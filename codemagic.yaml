@@ -1,0 +1,59 @@
+workflows:
+  m1-engine-macos-ci:
+    name: M1 Engine Metal & CPU CI (mac_mini_m2)
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    scripts:
+      - name: Hardware & Toolchain Provenance
+        script: |
+          set -euo pipefail
+          mkdir -p ci_logs
+          {
+            echo "provenance_tag=CI_MEASURED_M2_VM"
+            echo "uname=$(uname -a)"
+            echo "chip_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+            echo "hw_model=$(sysctl -n hw.model 2>/dev/null || echo unknown)"
+            echo "ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+            echo "mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+            sw_vers || true
+            xcodebuild -version || true
+            xcrun -sdk macosx metal --version || true
+          } | tee ci_logs/provenance.txt
+
+      - name: Engine CPU Tests (arm64 macOS)
+        script: |
+          set -euo pipefail
+          cd engine
+          make clean || true
+          make cpu_ref_test model_runner
+          ./cpu_ref_test | tee ../ci_logs/cpu_ref_test.txt
+          ./model_runner | tee ../ci_logs/model_runner.txt
+
+      - name: Offline Metal Shader Compile (-Werror) & Link
+        script: |
+          set -euo pipefail
+          mkdir -p ci_build
+          airs=()
+          for f in engine/*.metal; do
+            base=$(basename "$f" .metal)
+            echo "=== Compiling $f ==="
+            xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -c "$f" -o "ci_build/${base}.air"
+            airs+=("ci_build/${base}.air")
+          done
+          xcrun -sdk macosx metallib "${airs[@]}" -o ci_build/apple7_engine.metallib
+          echo "METAL_SHADERS_COMPILED=${#airs[@]}" | tee ci_logs/metal_compile.txt
+
+      - name: Metal Runtime Host & Bandwidth Probe
+        script: |
+          set -euo pipefail
+          cd engine
+          make engine_host
+          ./engine_host --m1-ci-ab 2>&1 | tee ../ci_logs/engine_host_ab.txt || true
+          cd ..
+          if [ -f m1_instrumentation/m1_bandwidth_probe.mm ]; then
+            clang++ -std=c++17 -O2 -fobjc-arc -framework Metal -framework Foundation \
+              m1_instrumentation/m1_bandwidth_probe.mm -o ci_build/m1_bandwidth_probe
+            ./ci_build/m1_bandwidth_probe --seconds 10 2>&1 | tee ci_logs/m1_bandwidth_probe.txt || true
+          fi
+    artifacts:
+      - ci_logs/**
