@@ -738,6 +738,10 @@ static void test_ternary_variable_k_moe(std::mt19937& rng, uint32_t req_active_k
 // MXFP4 (OCP E2M1 + E8M0 per 32, 4.25 bpw)
 // -----------------------------------------------------------------------------
 #include "mxfp4_ops.hpp"
+#include "cycle1_guards.hpp"
+#include "byte_ledger.hpp"
+#include "two_stage_lm_head_ops.hpp"
+#include "mla_quant_latent_ops.hpp"
 
 static void test_mxfp4_lut_and_e8m0() {
     const float expect[16] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
@@ -987,6 +991,290 @@ static void test_mxfp4_outlier_compare(std::mt19937& rng, const std::string& lab
     record(name, finite && bytes_ok, buf);
 }
 
+
+// ============================================================================
+// Cycle 1 Tests: AL-4 Hard Bans, #8 kv_lightweight_proj, #5 Clamped Adaptive-K,
+//                #10a/#10b Two-Stage LM Head, #11 Split-Precision Latent MLA KV
+// ============================================================================
+
+inline void record_result(const std::string& name, bool ok, const std::string& detail) { g_results.push_back({name, ok, detail}); }
+
+void test_c1_hard_bans_layer_skip_and_kv_b() {
+    std::string reason;
+    // #8 HARD BAN: kv_omit and kv_stale_copy MUST be rejected
+    const bool omit_rejected  = !validate_layer_skip_kv_policy(RawLayerSkipKvPolicy::BANNED_KV_OMIT, true, &reason);
+    const bool stale_rejected = !validate_layer_skip_kv_policy(RawLayerSkipKvPolicy::BANNED_KV_STALE_COPY, true, &reason);
+    // #8 HARD CONSTRAINT: kv_lightweight_proj WITHOUT explicit absolute RoPE MUST be rejected
+    const bool no_rope_rej    = !validate_layer_skip_kv_policy(RawLayerSkipKvPolicy::KV_LIGHTWEIGHT_PROJ, false, &reason);
+    // #8 ALLOWED: kv_lightweight_proj WITH explicit absolute RoPE MUST pass
+    const bool lw_ok          = validate_layer_skip_kv_policy(RawLayerSkipKvPolicy::KV_LIGHTWEIGHT_PROJ, true, &reason);
+
+    bool threw_omit = false;
+    try { (void)checked_layer_skip_mode(RawLayerSkipKvPolicy::BANNED_KV_OMIT, true); }
+    catch (const std::invalid_argument&) { threw_omit = true; }
+
+    // #1/#9 HARD BAN: kv_b (W_UK/W_UV) MUST NEVER be ternarized
+    const bool kvb_tern_rej   = !validate_kv_b_weight_format(WeightFormat::TERNARY160_1P8BPW, &reason);
+    const bool kvb_q4_ok      = validate_kv_b_weight_format(WeightFormat::Q4G64_4P5BPW, &reason);
+    const bool kvb_mxfp4_ok   = validate_kv_b_weight_format(WeightFormat::MXFP4_G32_4P25BPW, &reason);
+
+    const bool ok = omit_rejected && stale_rejected && no_rope_rej && lw_ok &&
+                    threw_omit && kvb_tern_rej && kvb_q4_ok && kvb_mxfp4_ok;
+    record_result("C1 Hard Bans: #8 kv_omit/stale & kv_b ternary rejected", ok,
+                  ok ? "kv_omit/stale/no-absRoPE/kv_b-ternary ALL rejected; lw+absRoPE & Q4/MXFP4 ok" : "guard failed");
+}
+
+void test_c1_c5_clamped_adaptive_topk_phase_shift() {
+    std::string reason;
+    // HARD CONSTRAINT: unclamped EMAThresholdController MUST be rejected
+    AdaptiveTopKConfig banned{};
+    banned.mode = AdaptiveTopKControllerMode::BANNED_UNCLAMPED_EMA;
+    const bool ema_rejected = !validate_adaptive_topk_config(banned, &reason);
+
+    // EXP-005 C=9 enforcement when speculating
+    AdaptiveTopKConfig bad_spec{};
+    bad_spec.speculative_verify = true;
+    bad_spec.spec_expert_budget_c = 6u;
+    const bool bad_spec_rej = !validate_adaptive_topk_config(bad_spec, &reason);
+
+    AdaptiveTopKConfig good_spec{};
+    good_spec.speculative_verify = true;
+    good_spec.spec_expert_budget_c = 9u;
+    const bool good_spec_ok = validate_adaptive_topk_config(good_spec, &reason);
+
+    // MR-005 phase-shift stress: 200 steps of flat/uniform router probabilities
+    // followed by 200 steps of sharp probabilities; clamped controller must NEVER
+    // collapse p_thresh below p_min or collapse K -> 1 on flat distribution.
+    AdaptiveTopKConfig clamped{};
+    clamped.mode     = AdaptiveTopKControllerMode::CLAMPED_P_MIN_CONTROLLER;
+    clamped.p_thresh = A7_C5_CALIBRATED_P_THRESH; // 0.6656
+    clamped.p_min    = A7_C5_DEFAULT_P_MIN;       // 0.5000
+    clamped.k_min    = 1u;
+    clamped.k_max    = 6u;
+
+    std::vector<float> flat_probs(64u, 1.0f / 64.0f);
+    uint32_t ids[6] = {};
+    float wts[6] = {};
+    uint32_t min_k_flat = 6u;
+    float min_p_seen = 1.0f;
+    for (int step = 0; step < 200; ++step) {
+        const uint32_t k = select_adaptive_topk_safe(flat_probs.data(), 64u, clamped, ids, wts);
+        if (k < min_k_flat) min_k_flat = k;
+        // Drive controller aggressively downward (simulating MR-005 burst)
+        clamped.p_thresh = update_clamped_p_thresh(clamped.p_thresh, static_cast<float>(k), 1.0f, clamped.p_min, 0.10f);
+        if (clamped.p_thresh < min_p_seen) min_p_seen = clamped.p_thresh;
+    }
+    // On flat top-6 (each 1/6 = 16.67%), p_min = 0.50 guarantees K >= 3 (never collapses to K=1!)
+    const bool no_collapse = (min_p_seen >= clamped.p_min - 1e-6f) && (min_k_flat >= 3u);
+
+    // Fixed calibrated p_thresh = 0.6656 on flat top-6 -> K = 4 (4/6 = 0.6667 >= 0.6656)
+    AdaptiveTopKConfig fixed{};
+    const uint32_t k_fixed_flat = select_adaptive_topk_safe(flat_probs.data(), 64u, fixed, ids, wts);
+    const bool fixed_ok = (k_fixed_flat == 4u);
+
+    const bool ok = ema_rejected && bad_spec_rej && good_spec_ok && no_collapse && fixed_ok;
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "ema_rej=%d C9_ok=%d min_p=%.3f min_k_flat=%u fixed_flat_k=%u",
+                  ema_rejected, good_spec_ok && bad_spec_rej, min_p_seen, min_k_flat, k_fixed_flat);
+    record_result("C1 #5 Clamped/Fixed Adaptive-K (MR-005 phase-shift safe)", ok, buf);
+}
+
+void test_c1_c10_two_stage_lm_head(std::mt19937& rng) {
+    // 1. Exact byte accounting for DeepSeek-V2-Lite (V=102400, D=2048, M=2048, r=256)
+    const LmHeadByteSummary bs = compute_lm_head_byte_summary(102400u, 2048u, 2048u, 256u);
+    const bool bytes_ok = (bs.full_q4_bytes   == 117964800ull) &&
+                          (bs.v10a_total_bytes ==  17399808ull) &&
+                          (bs.v10b_total_bytes ==  47620096ull) &&
+                          (lm_head_weight_bytes(102400u, 2048u, LmHeadFormat::TWO_STAGE_10A_SVD)     == 17399808ull) &&
+                          (lm_head_weight_bytes(102400u, 2048u, LmHeadFormat::TWO_STAGE_10B_TERNARY) == 47620096ull);
+    char bbuf[160];
+    std::snprintf(bbuf, sizeof(bbuf), "full=%.2fMB 10a=%.2fMB (-%.2f%%) 10b=%.2fMB (-%.2f%%)",
+                  bs.full_q4_bytes / 1e6, bs.v10a_total_bytes / 1e6, bs.v10a_reduction_pct,
+                  bs.v10b_total_bytes / 1e6, bs.v10b_reduction_pct);
+    record_result("C1 #10 LM Head Exact Byte Accounting (17.40 / 47.62 MB)", bytes_ok, bbuf);
+
+    // 2. SVD >= 85% energy gate
+    const bool gate_ok = (select_lm_head_variant_by_svd_gate(0.90) == LmHeadVariant::TWO_STAGE_10A_SVD_Q4) &&
+                         (select_lm_head_variant_by_svd_gate(0.85) == LmHeadVariant::TWO_STAGE_10A_SVD_Q4) &&
+                         (select_lm_head_variant_by_svd_gate(0.849) == LmHeadVariant::TWO_STAGE_10B_TERNARY_EXP010) &&
+                         (select_lm_head_variant_by_svd_gate(0.54) == LmHeadVariant::TWO_STAGE_10B_TERNARY_EXP010);
+    record_result("C1 #10a SVD Energy Gate (>=85% -> 10a, <85% -> 10b)", gate_ok,
+                  gate_ok ? "0.90/0.85 -> 10a; 0.849/0.54 -> 10b fallback" : "gate mismatch");
+
+    // 3. End-to-end 10a (low-rank SVD) & 10b (EXP-010 ternary) + top-M + zero-extra-byte hybrid logits
+    const uint32_t V = 512u, D = 320u, r = 64u, M = 64u;
+    std::vector<float> U_T(static_cast<size_t>(r) * D);
+    std::vector<float> V_mat(static_cast<size_t>(V) * r);
+    std::vector<float> W(static_cast<size_t>(V) * D, 0.0f);
+    std::vector<float> x(D);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+    for (float& v : U_T)   v = nd(rng);
+    for (float& v : V_mat) v = nd(rng);
+    for (float& v : x)     v = nd(rng);
+    // Construct power-law low-rank W = V_mat * U_T
+    for (uint32_t v = 0; v < V; ++v) {
+        for (uint32_t d = 0; d < D; ++d) {
+            float s = 0.0f;
+            for (uint32_t k = 0; k < r; ++k) s += V_mat[v * r + k] * U_T[k * D + d];
+            W[v * D + d] = s;
+        }
+    }
+
+    const uint32_t b_d = D / 64u;
+    const uint32_t b_r = r / 64u;
+    std::vector<Q4G64Block> W_q4(static_cast<size_t>(V) * b_d);
+    std::vector<Q4G64Block> U_q4(static_cast<size_t>(r) * b_d);
+    std::vector<Q4G64Block> V_q4(static_cast<size_t>(V) * b_r);
+    quantize_q4_g64(W.data(),     W.size(),     W_q4.data());
+    quantize_q4_g64(U_T.data(),   U_T.size(),   U_q4.data());
+    quantize_q4_g64(V_mat.data(), V_mat.size(), V_q4.data());
+
+    // Exact full Q4 reference logits
+    std::vector<float> ref_q4(V);
+    for (uint32_t v = 0; v < V; ++v) {
+        ref_q4[v] = sim_c10_q4g64_row_dot(W_q4.data() + v * b_d, b_d, D, x.data());
+    }
+    const uint32_t ref_top1 = static_cast<uint32_t>(
+        std::max_element(ref_q4.begin(), ref_q4.end()) - ref_q4.begin());
+
+    // 10a Stage-1 + top-M + Stage-2 hybrid merge
+    std::vector<float> z10a(V), hyb10a(V), stg2_10a(M);
+    std::vector<uint32_t> sl10a(M);
+    sim_lm_head_10a_stage1_svd(U_q4.data(), r, D, V_q4.data(), V, x.data(), z10a.data());
+    select_top_m_shortlist(z10a.data(), V, M, sl10a.data());
+    sim_lm_head_stage2_and_hybrid_merge(W_q4.data(), V, D, x.data(), z10a.data(), sl10a.data(), M, hyb10a.data(), stg2_10a.data());
+
+    double max_stg2_err_10a = 0.0;
+    for (uint32_t i = 0; i < M; ++i) {
+        max_stg2_err_10a = std::max(max_stg2_err_10a, std::fabs(static_cast<double>(hyb10a[sl10a[i]] - ref_q4[sl10a[i]])));
+    }
+    const uint32_t top1_10a = static_cast<uint32_t>(
+        std::max_element(hyb10a.begin(), hyb10a.end()) - hyb10a.begin());
+    const bool ok10a = (max_stg2_err_10a == 0.0) && (top1_10a == ref_top1);
+    char b10a[128];
+    std::snprintf(b10a, sizeof(b10a), "stage2_err=%.2e top1_match=%d (%u==%u)",
+                  max_stg2_err_10a, top1_10a == ref_top1, top1_10a, ref_top1);
+    record_result("C1 #10a SVD Q4 + Top-M + Hybrid Logits Parity", ok10a, b10a);
+
+    // 10b EXP-010 Ternary Stage-1 + top-M + Stage-2 hybrid merge
+    Exp010TernaryMatrix T_mat = quantize_exp010_ternary(W.data(), V, D);
+    std::vector<float> z10b(V), hyb10b(V), stg2_10b(M);
+    std::vector<uint32_t> sl10b(M);
+    sim_lm_head_10b_stage1_ternary(T_mat, x.data(), z10b.data());
+    select_top_m_shortlist(z10b.data(), V, M, sl10b.data());
+    sim_lm_head_stage2_and_hybrid_merge(W_q4.data(), V, D, x.data(), z10b.data(), sl10b.data(), M, hyb10b.data(), stg2_10b.data());
+
+    double max_stg2_err_10b = 0.0;
+    for (uint32_t i = 0; i < M; ++i) {
+        max_stg2_err_10b = std::max(max_stg2_err_10b, std::fabs(static_cast<double>(hyb10b[sl10b[i]] - ref_q4[sl10b[i]])));
+    }
+    const uint32_t top1_10b = static_cast<uint32_t>(
+        std::max_element(hyb10b.begin(), hyb10b.end()) - hyb10b.begin());
+    const bool ok10b = (max_stg2_err_10b == 0.0) && (top1_10b == ref_top1);
+    char b10b[128];
+    std::snprintf(b10b, sizeof(b10b), "stage2_err=%.2e top1_match=%d (%u==%u)",
+                  max_stg2_err_10b, top1_10b == ref_top1, top1_10b, ref_top1);
+    record_result("C1 #10b EXP-010 Ternary + Top-M + Hybrid Logits Parity", ok10b, b10b);
+}
+
+void test_c1_c11_split_precision_mla_kv(std::mt19937& rng) {
+    // 1. Strict FP16 k_pe guard + exact byte footprints (416 / 400 / 672 B/L/tok)
+    std::string reason;
+    const bool kpe_rej = !validate_mla_kpe_precision(MlaKpePrecision::BANNED_QUANTIZED_KPE, &reason);
+    const bool kpe_ok  = validate_mla_kpe_precision(MlaKpePrecision::STRICT_FP16, &reason);
+    const bool bytes_ok = (mla_latent_kv_bytes_per_layer_tok(MlaLatentQuantFormat::FP16_REF)  == 1152ull) &&
+                          (mla_latent_kv_bytes_per_layer_tok(MlaLatentQuantFormat::Q4_G64)    ==  416ull) &&
+                          (mla_latent_kv_bytes_per_layer_tok(MlaLatentQuantFormat::MXFP4_G32) ==  400ull) &&
+                          (mla_latent_kv_bytes_per_layer_tok(MlaLatentQuantFormat::Q8_G64)    ==  672ull);
+    record_result("C1 #11 Strict FP16 k_pe Guard & Exact Bytes (416/400/672)", kpe_rej && kpe_ok && bytes_ok,
+                  "FP16=1152B Q4=416B MXFP4=400B Q8=672B; quantized k_pe rejected");
+
+    // 2. Parity test for all 3 quantized c_KV formats (Q4_G64, MXFP4_G32, Q8_G64)
+    //    vs FP32 reference absorbed MLA (16 heads, d_c=512, d_r=64, T=64, Split-K=4)
+    const uint32_t H = 16u, dc = 512u, dr = 64u, T = 64u;
+    const float scale = 1.0f / std::sqrt(192.0f);
+    std::normal_distribution<float> nd(0.0f, 0.25f);
+
+    std::vector<float> q_abs_f(H * dc), q_pe_f(H * dr);
+    std::vector<float> c_kv_f(T * dc),  k_pe_f(T * dr);
+    for (float& v : q_abs_f) v = nd(rng);
+    for (float& v : q_pe_f)  v = nd(rng);
+    for (float& v : c_kv_f)  v = nd(rng);
+    for (float& v : k_pe_f)  v = nd(rng);
+
+    const std::vector<uint16_t> q_abs_h = vec_f32_to_f16(q_abs_f);
+    const std::vector<uint16_t> q_pe_h  = vec_f32_to_f16(q_pe_f);
+    const std::vector<uint16_t> k_pe_h  = vec_f32_to_f16(k_pe_f); // strictly FP16!
+
+    // Exact FP32 reference o_lat[16, 512]
+    std::vector<float> ref_o(H * dc, 0.0f);
+    for (uint32_t h = 0; h < H; ++h) {
+        std::vector<float> scores(T, 0.0f);
+        float m = -std::numeric_limits<float>::infinity();
+        for (uint32_t t = 0; t < T; ++t) {
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < dc; ++d) dot += q_abs_f[h * dc + d] * c_kv_f[t * dc + d];
+            for (uint32_t d = 0; d < dr; ++d) dot += q_pe_f[h * dr + d]  * k_pe_f[t * dr + d];
+            scores[t] = dot * scale;
+            if (scores[t] > m) m = scores[t];
+        }
+        float l = 0.0f;
+        for (uint32_t t = 0; t < T; ++t) { scores[t] = std::exp(scores[t] - m); l += scores[t]; }
+        for (uint32_t t = 0; t < T; ++t) {
+            const float w = scores[t] / l;
+            for (uint32_t d = 0; d < dc; ++d) ref_o[h * dc + d] += w * c_kv_f[t * dc + d];
+        }
+    }
+
+    auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+            na  += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+            nb  += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+    };
+
+    MLALatentQuantParams p{T, 4u, scale, 0u};
+
+    // Q8_G64 (quality fallback)
+    std::vector<Q8G64Block> c_q8(T * C11_Q8_GROUPS);
+    for (uint32_t t = 0; t < T; ++t) quantize_c_kv_q8_g64(c_kv_f.data() + t * dc, c_q8.data() + t * C11_Q8_GROUPS);
+    std::vector<uint16_t> o_q8(H * dc);
+    sim_mla_latent_decode_quant(MlaLatentQuantFormat::Q8_G64, q_abs_h.data(), q_pe_h.data(), c_q8.data(), k_pe_h.data(), p, o_q8.data());
+    auto o_q8_f = vec_f16_to_f32(o_q8);
+    auto e_q8 = compute_error(o_q8_f.data(), ref_o.data(), ref_o.size());
+    double c_q8_sim = cos_sim(o_q8_f, ref_o);
+    char bq8[128];
+    std::snprintf(bq8, sizeof(bq8), "cos=%.6f max=%.2e relL2=%.2e", c_q8_sim, e_q8.max_abs, e_q8.rel_l2);
+    record_result("C1 #11 MLA Quant KV Q8_G64 (672B, 16h-shared FP16 accum)", c_q8_sim > 0.9998 && e_q8.max_abs < 5e-3, bq8);
+
+    // Q4_G64 (primary)
+    std::vector<Q4G64Block> c_q4(T * C11_Q4_GROUPS);
+    for (uint32_t t = 0; t < T; ++t) quantize_c_kv_q4_g64(c_kv_f.data() + t * dc, c_q4.data() + t * C11_Q4_GROUPS);
+    std::vector<uint16_t> o_q4(H * dc);
+    sim_mla_latent_decode_quant(MlaLatentQuantFormat::Q4_G64, q_abs_h.data(), q_pe_h.data(), c_q4.data(), k_pe_h.data(), p, o_q4.data());
+    auto o_q4_f = vec_f16_to_f32(o_q4);
+    auto e_q4 = compute_error(o_q4_f.data(), ref_o.data(), ref_o.size());
+    double c_q4_sim = cos_sim(o_q4_f, ref_o);
+    char bq4[128];
+    std::snprintf(bq4, sizeof(bq4), "cos=%.6f max=%.2e relL2=%.2e", c_q4_sim, e_q4.max_abs, e_q4.rel_l2);
+    record_result("C1 #11 MLA Quant KV Q4_G64 (416B, 16h-shared FP16 accum)", c_q4_sim > 0.995 && e_q4.max_abs < 3e-2, bq4);
+
+    // MXFP4_G32 (secondary)
+    std::vector<Mxfp4Block32> c_mx(T * C11_MXFP4_GROUPS);
+    for (uint32_t t = 0; t < T; ++t) quantize_c_kv_mxfp4_g32(c_kv_f.data() + t * dc, c_mx.data() + t * C11_MXFP4_GROUPS);
+    std::vector<uint16_t> o_mx(H * dc);
+    sim_mla_latent_decode_quant(MlaLatentQuantFormat::MXFP4_G32, q_abs_h.data(), q_pe_h.data(), c_mx.data(), k_pe_h.data(), p, o_mx.data());
+    auto o_mx_f = vec_f16_to_f32(o_mx);
+    auto e_mx = compute_error(o_mx_f.data(), ref_o.data(), ref_o.size());
+    double c_mx_sim = cos_sim(o_mx_f, ref_o);
+    char bmx[128];
+    std::snprintf(bmx, sizeof(bmx), "cos=%.6f max=%.2e relL2=%.2e", c_mx_sim, e_mx.max_abs, e_mx.rel_l2);
+    record_result("C1 #11 MLA Quant KV MXFP4_G32 (400B, 16h-shared FP16)", c_mx_sim > 0.990 && e_mx.max_abs < 5e-2, bmx);
+}
+
 int main() {
     std::mt19937 rng(20261223u);
 
@@ -1048,6 +1336,13 @@ int main() {
     test_mxfp4_moe_variable_k(rng, 99);
     test_mxfp4_outlier_compare(rng, "DeepSeek kv_b [4096 x 512]", 4096, 512);
     test_mxfp4_outlier_compare(rng, "Dense-8B attention proj [4096 x 4096]", 4096, 4096);
+
+
+    // Cycle 1 cleared stack tests (AL-4 hard bans, #5, #8, #10a/#10b, #11)
+    test_c1_hard_bans_layer_skip_and_kv_b();
+    test_c1_c5_clamped_adaptive_topk_phase_shift();
+    test_c1_c10_two_stage_lm_head(rng);
+    test_c1_c11_split_precision_mla_kv(rng);
 
     // Summary table
     std::printf("\n==========================================================================================\n");

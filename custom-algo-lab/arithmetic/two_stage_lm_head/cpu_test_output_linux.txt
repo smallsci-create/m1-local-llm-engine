@@ -1,0 +1,2 @@
+SUMMARY: passed=73 failed=0 total=73
+RESULT: PASS

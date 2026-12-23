@@ -2,6 +2,8 @@
 
 **Maintained by:** Integrator & Scribe
 **Snapshot taken:** 2026-12-23, about 3:28 PM ET (America/Detroit). `/workspace/engine/` was being changed by the Metal Kernel Engineer throughout this audit (MXFP4 files appeared at 3:22–3:28 PM ET), so the engine section describes the engine as of about 3:28 PM ET.
+**Cycle 1 update:** 2026-12-23, about 5:10 PM ET (America/Detroit), after `GATE A5-C1 (CPU) | PASS` (see §2.2, §3.5 and §6).
+**Post-wiring lock:** 2026-12-23, about 5:20 PM ET (America/Detroit). Metal Kernel Engineer (`MKE-5`) finished the Cycle 1 wiring in `/workspace/engine/`. The Integrator independently re-ran every engine check and replaced the provisional §4.1 with the verified results. The Integrator did not modify any file under `/workspace/engine/` and pushed nothing to any git remote.
 **Rule:** This file records only facts found in files under `/workspace/`. No hardware timing in this document was measured on Apple hardware.
 
 ---
@@ -58,9 +60,10 @@ Companion correctness gates that apply alongside the floor (`wave3/harness/harne
 
 Note: in this project "M4" is a milestone/gate name. It does not mean the Apple M4 chip, except where hardware is named explicitly.
 
-### 2.2 Prototype Freeze (user-approved efficiency pivot)
+### 2.2 Prototype Freeze (user-approved efficiency pivot) — LIFTED for the 24/7 loop
 
-- **No new prototypes** until real Apple Silicon Metal execution and ruler measurements land.
+- **Governance update (Cycle 1):** the Prototype Freeze has been **lifted for the 24/7 loop**, so new prototypes (Cycle 2 seeds such as #12, see §6.4) may be built again. The **Weekly Batched Gate Review** (§2.3) and the strict provenance labels (§0) stay in force. No candidate is promoted without the `PENDING_M1` gates in §6.3.
+- Original freeze rule, kept for the record: **No new prototypes** until real Apple Silicon Metal execution and ruler measurements land.
 - The Metal Kernel Engineer's **in-flight MXFP4 kernel in `/workspace/engine/`** is the final pre-freeze piece.
 - After MXFP4 finishes, the **Integrator wires the full combined stack `#9 + #1(Q4/MXFP4 kv_b) + #5 + #8`**.
 - This pass did not modify anything under `/workspace/engine/` (read and run only).
@@ -100,7 +103,7 @@ Key architecture findings (analytical):
 
 - Wave 2's M1 gate instrumentation is the kit in `m1_instrumentation/` (above). All gate numbers are `PENDING_M1`.
 - The Metal kernel engineering lives in `/workspace/engine/`: Apple7 MSL decode kernels, the CPU-parity engine and the macOS host runner (§4).
-- Reference survey figures (not measurements): MoE 27.5 tok/s at 1K and 18.3 tok/s at 4K (protocol.md §2). The modeled 10.6 tok/s Qwen baseline in `queue.tsv` is never used as the baseline.
+- Reference survey figures (PROJECTED, PENDING_M1 — not measurements): MoE 27.5 tok/s at 1K and 18.3 tok/s at 4K (protocol.md §2). The modeled 10.6 tok/s Qwen baseline in `queue.tsv` is never used as the baseline.
 
 ### 3.3 Wave 3 — Sideways Search
 
@@ -174,7 +177,9 @@ Totals: **4 PROMOTED** (LP-001, LP-002, LP-009, LP-010), **6 KILLED**. `/workspa
 | AL-3 | `structure/cand05_adaptive_topk_moe/` (#5) | Built (`CPU_VERIFIED`); real-model quality `PENDING_M1` |
 | AL-3 | `structure/cand08_dynamic_layer_skip/` (#8) | Built (`CPU_VERIFIED`); surrogate at 25% skip fails D_KL / top-1; real quality `PENDING_M1` |
 | AL-3 | `composition/composition_matrix.md` (A4) | 4 pairs analyzed; 21/21 CPU tests OK; recommends the safe stack (§4) |
-| AL-4 | `heldout/`, `heldout_report.md` | Held-out suite sealed pre-A2 at 2:00:51 PM ET (7/7 OK); re-sealed at 2:35:02 PM ET with the KV-coherence probe for #8 (8/8 OK). **A5 adversarial evaluation has not started; no survivors evaluated.** |
+| AL-4 | `heldout/`, `heldout_report.md`, `a5_results/` | Held-out suite sealed pre-A2 at 2:00:51 PM ET (7/7 OK); re-sealed at 2:35:02 PM ET with the KV-coherence probe for #8 (8/8 OK). **Cycle 1 CPU-side A5 sealed held-out verification done: `GATE A5-C1 (CPU) \| PASS`** (seal `INTACT 8/8` pre/post-A5). See §6. |
+| AL-2 (C1) | `arithmetic/two_stage_lm_head/` (#10a/#10b) | CPU tests 73/73 PASS; MSL syntax PASS (`CPU_VERIFIED`); `PENDING_M1` |
+| AL-3 (C1) | `structure/cand11_quantized_latent_mla_kv/` (#11) | 11 CPU unit tests PASS; MSL syntax PASS (`CPU_VERIFIED`); `PENDING_M1` |
 
 ---
 
@@ -243,12 +248,147 @@ Composition rules: do **not** ternarize kv_b (W_UK/W_UV), because it interferes.
 
 ---
 
+### 4.1 Cycle 1 engine wiring status — post-wiring, independently verified (locked)
+
+`MKE-5` wired the Cycle 1 combined stack into `/workspace/engine/`: `#8 kv_lightweight_proj`, `#10` (10a/10b two-stage LM head), `#11` quantized latent MLA KV, `Q4/MXFP4 kv_b`, `#5` clamped `p_thresh`, the Cycle 1 guards (`cycle1_guards.hpp`), and the `engine_host` M1 CI A/B hooks. The Integrator re-ran every check below on the Linux box at about 5:13–5:19 PM ET.
+
+| Check (in `/workspace/engine/`) | Independently verified result | Label |
+|---|---|---|
+| `make test` (`cpu_ref_test`) | exit 0, **54 / 54 tests PASSED**, 0 `[FAIL]` lines | `CPU_VERIFIED` |
+| `make test-asan` (ASan + UBSan) | exit 0, **54 / 54 tests PASSED**; 0 sanitizer errors, 0 leaks (no `AddressSanitizer` / `LeakSanitizer` / `runtime error` reports) | `CPU_VERIFIED` |
+| `make check-metal` | **7 / 7 `.metal` shaders PASS** (`q4_gemv`, `decode_ops`, `mla_absorbed`, `ternary_gemv`, `mxfp4_gemv`, `two_stage_lm_head`, `mla_quant_latent`), but **only with `CXX=clang++`**. Plain `make check-metal` exits 2 (see discrepancy D1) | `CPU_VERIFIED` (syntax only) |
+| `make check-host` (`engine_host.mm`) | **PASS** ("engine_host.mm ObjC++ static syntax check PASSED."), but **only with `CXX=clang++`**. Plain `make check-host` exits 2 (D1) | `CPU_VERIFIED` (syntax only) |
+| `make run` (`model_runner`) | exit 0; "All Mode 1 live decode checks & Modes 2/3/4 byte-ledger accounting PASSED. M1_TIMING=PENDING_M1". Modes 1, 2, 3 and 4 all present and PASS | `CPU_VERIFIED` |
+| `engine_host.mm` A/B CLI | `--ab-ternary-vs-q4` (line 374), `--ab-mla-kv` (375), `--ab-lm-head-gate` (376), `--m1-ci-ab` (377) are present in `main()`. `M1_CI_AB|` output lines are printed at lines 197, 257, 287, 364 and 366. The A/B path returns 0 without running the default correctness suite | source confirmed |
+
+**Discrepancy D1 (compiler selection):** `engine/Makefile` sets `CXX ?= clang++`, but GNU make's built-in default `CXX = g++` counts as already defined, so plain `make` uses **g++**. g++ rejects `#pragma unroll` in the shaders under `-Werror` and does not accept `-fblocks`, so `make check-metal` and `make check-host` fail as written. With `CXX=clang++` both pass 7/7 and PASS. MKE-5's reported 7/7 and host PASS match the `CXX=clang++` runs. `make test`, `make test-asan` and `make run` pass under g++. `run_local_metal_check.sh` picks clang++ itself, so it is not affected. Suggested one-line fix for MKE-5 (not applied, because engine sources are frozen for this pass): `CXX ?= clang++` -> `override CXX := clang++`, or pass `CXX=clang++` explicitly.
+
+#### Mode 4 Cycle 1 byte ledger at 4K (from `./model_runner`, independently captured)
+
+Analytical bytes; all tok/s columns are roofline projections at 67 / 54 / 43.6% of 68.25 GB/s, **`PENDING_M1`**.
+
+| Mode 4 row (L=4096, K_t=3.00) | W MB | KV MB | LM MB | **Total MB/tok** | disp | tok/s @67% / 54% / 43.6% (`PENDING_M1`) |
+|---|---|---|---|---|---|---|
+| C1-Safe: #9+#1(kv_b=Q4)+#5+#8lw (FP16 KV, Q4 LM) | 405.54 | 94.40 | 117.97 | **501.30** | 360 | 91.2 / 73.5 / 59.4 |
+| **C1-Safe + #11(Q4 416B) + #10a(SVD 17.4MB)** | 304.97 | 34.09 | 17.41 | **340.42** | 362 | 134.3 / 108.3 / 87.4 |
+| C1-Safe + #11(MXFP4 400B) + #10a(SVD 17.4MB) | 304.97 | 32.78 | 17.41 | **339.11** | 362 | 134.8 / 108.7 / 87.7 |
+| C1-Safe + #11(Q8 672B fb) + #10a(SVD 17.4MB) | 304.97 | 55.07 | 17.41 | **361.40** | 362 | 126.5 / 102.0 / 82.3 |
+| C1-Safe + #11(Q4 416B) + #10b(Tern 47.6MB) | 335.19 | 34.09 | 47.63 | **370.64** | 362 | 123.4 / 99.4 / 80.3 |
+| C1-Safe(kv_b=MXFP4) + #11(Q4) + #10a(SVD) | 303.66 | 34.09 | 17.41 | **339.11** | 362 | 134.8 / 108.7 / 87.7 |
+| C1-Safe(kv_b=MXFP4) + #11(Q4) + #10b(Tern) | 333.88 | 34.09 | 47.63 | **369.33** | 362 | 123.8 / 99.8 / 80.6 |
+| C1-Fallback(sh=Q4,kv_b=Q4) + #11(Q4) + #10a | 437.08 | 34.09 | 17.41 | **472.53** | 362 | 96.8 / 78.0 / 63.0 |
+| C1-Fallback(sh=Q4,kv_b=Q4) + #11(Q4) + #10b | 467.30 | 34.09 | 47.63 | **502.75** | 362 | 91.0 / 73.3 / 59.2 |
+
+At L=1024 the same rows are 430.52 / 314.86 / 314.54 / 320.11 / 345.08 / 313.55 / 343.77 / 446.97 / 477.19 MB/tok. Mode 2 C3 now reads `Full-Tern160(kv_b=Q4)`: 630.99 MB/tok at 4K (72.5 / 58.4 / 47.2 tok/s roofline, `PENDING_M1`), so kv_b is no longer ternarized there.
+
+**Discrepancy D2 (engine ledger vs `portfolio.md` §2 estimates, §6.3):**
+
+| Configuration | `portfolio.md` 4K MB/tok | `model_runner` Mode 4 4K MB/tok | Difference |
+|---|---|---|---|
+| Safe stack (C1-Safe) | 483.48 | 501.30 | +17.82 (+3.7%) |
+| Safe + #10a + #11 (`q4_g64`) | 322.62 | 340.42 | +17.80 (+5.5%) |
+| Safe + #10b + #11 (`q4_g64`) | 352.84 | 370.64 | +17.80 (+5.0%) |
+| Fallback (sh=Q4) + #10a + #11 (`q4_g64`) | 477.83 | 472.53 | −5.30 (−1.1%) |
+
+The engine ledger is the runnable reference from here on. The `portfolio.md` figures stay as AL-0's analytical estimates. The cause of the gap has not been reconciled. Every roofline tok/s figure is `PENDING_M1`.
+
+#### M1 CI A/B CLI flags, wired into both validation paths
+
+| Flag | Hook | Expected `M1_CI_AB` variants |
+|---|---|---|
+| `./engine_host --ab-ternary-vs-q4` | #1 TernaryBlock160 vs Q4_G64 vs MXFP4_G32 GEMV (1408x2048) | `hook=ternary_vs_q4`: `q4_g64`, `mxfp4_g32`, `ternary_g160` |
+| `./engine_host --ab-mla-kv` | #11 vs #9 FP16 MLA KV at 4K | `hook=mla_kv_4k`: `c11_q4_g64`, `c11_mxfp4_g32`, `c11_q8_g64`, `c9_fp16_ref` |
+| `./engine_host --ab-lm-head-gate` | #10a SVD (svd_gate_min=0.85) vs #10b EXP-010 ternary | `hook=lm_head_gate`: `c10a_svd_q4`, `c10b_ternary_exp010` |
+| `./engine_host --m1-ci-ab` / `make m1-ci-ab` | all three hooks | all 9 lines |
+
+- `.github/workflows/m1-ci.yml`: the `engine-ci` A/B step now runs the three individual flags and then `--m1-ci-ab`, each from `engine/`. A hook is `RAN_PASS` only if it exits 0, prints every expected variant and has no `[FAIL]`/NaN/Inf lines. Otherwise it is `RAN_FAIL` and the step fails. A flag missing from `engine_host.mm` is reported as `NOT_WIRED` and also fails the step. The per-hook status and all `M1_CI_AB|...` lines go into the `CI_MEASURED_M1` summary JSON (`m1_ci_ab_lines`) and `ci_artifact/M1_CI_AB_lines.txt`. Still `workflow_dispatch` only; every job has `timeout-minutes: 60`; every model download has `timeout-minutes: 15` and `HF_TOKEN: ${{ secrets.HF_TOKEN }}`; `tools/audit_claims.py` and `tools/lm_head_svd_gate.py` are kept. `yaml.safe_load` OK; `bash -n` OK on all 22 `run:` blocks. The A/B step logic was exercised on Linux only with a mock `engine_host` (positive case: all `RAN_PASS`, 18 lines; negative case: missing variants give `RAN_FAIL`, exit 1). No `CI_MEASURED_M1` result exists.
+- `run_local_metal_check.sh`: on macOS it builds `engine_host` into the scratch dir (`BUILD_DIR`) and runs `$BUILD_DIR/engine_host` with the three individual flags and `--m1-ci-ab`. The report lists each hook's status and every captured `M1_CI_AB` line, tagged with the host provenance. Shader correctness is valid on M1/M2/M3/M4; the timing baseline is valid only on bare-metal base M1. On Linux it confirms the four flags are present in `engine_host.mm` and reports the A/B results as `PENDING_M1`. `--check-svd MODEL_DIR` still works (`SKIP_NO_MODEL` for a missing dir; exit 2 if MODEL_DIR is omitted). `bash -n` OK. Linux run: exit 0, `cpu_ref_test` 54/54, `model_runner` PASS, 7/7 shaders syntax PASS, A/B `PENDING_M1`, OVERALL PASS. A mocked-macOS run (fake `uname`/`xcrun`/`clang++` host, **not** real Metal) exercised the Darwin branch: positive case PASS, negative case exit 1.
+
+GPU execution of the A/B hooks, and all A/B `us`/`gbs` values, are `PENDING_M1`.
+
+---
+
 ## 5. Open Blockers
 
 1. **No Apple Silicon execution yet.** All five Wave 2 M1 gate numbers, the Wave 3 baseline, and every engine GPU path are `PENDING_M1`.
 2. **Wave 3 on HOLD** until the harness reproduces the Wave 2 M1 baseline. No Referee verdicts exist.
-3. **MXFP4 kernel in flight** (Metal Kernel Engineer). The combined-stack integration waits for it.
-4. **#8 kv_lightweight_proj is not yet in `/workspace/engine/`.** MXFP4 is landing (kernel, CPU ops, ledger Mode 3, tests) but is not yet wired as the kv_b format of the combined `#9 + #1 + #5 + #8` stack. `engine/README.md` is stale about MXFP4.
+3. **Cycle 1 engine wiring: landed and locked (`CPU_VERIFIED`).** See §4.1. Remaining engine item: plain `make check-metal` / `make check-host` use g++ and fail (discrepancy D1); use `CXX=clang++`.
+4. **#8 kv_lightweight_proj integration**: included in the landed MKE-5 Cycle 1 wiring (Mode 4 C1-Safe rows, §4.1). GPU execution `PENDING_M1`.
 5. **Validation scripts present but never executed on Apple hardware:** `.github/workflows/m1-ci.yml` (YAML parses) and `run_local_metal_check.sh` (`bash -n` passes).
-6. **Quality gates on the real checkpoint** (ternary #1, layer skip #8, kv_b format) are unrun. Wave 5 A5 has not started.
+6. **Quality gates on the real checkpoint** (ternary #1, layer skip #8, kv_b format, `#11 q4_g64` vs `q8_g64`, `#10a` real `lm_head.weight` SVD energy) are unrun (`PENDING_M1`). The CPU-side Wave 5 A5 Cycle 1 evaluation is done (§6); real-checkpoint M4 `dPPL` is not.
 7. **M4 floor sign-off needed:** seed and reference model (§2.1). The throughput target also differs between documents (50–100 vs 60–100 tok/s).
+
+---
+
+## 6. Cycle 1 — `GATE A5-C1 (CPU) | PASS`
+
+**Verdict source:** `custom-algo-lab/portfolio.md` (AL-0, updated 4:59 PM ET): `GATE A5-C1 (CPU) | PASS (CONDITIONAL, PENDING_M1)`. Evidence: `custom-algo-lab/heldout_report.md` (AL-4, updated 4:55 PM ET) and raw artifacts in `custom-algo-lab/a5_results/`.
+
+- **Seal:** pre-A5 and post-A5 both `status=INTACT | files=8` (`MANIFEST.sha256` `91dd3a86…fea28`). The Integrator re-ran `sha256sum -c MANIFEST.sha256` in `custom-algo-lab/heldout/`: 8/8 OK.
+- **Where it ran:** Linux x86_64 CPU only (GCC C++17 `-O3`, NumPy 2.5.5). Every pass below is `CPU_VERIFIED`. **Zero candidates are promoted** to `MEASURED_M1`, `CI_MEASURED_M1` or `PROMOTE-CANDIDATE`.
+
+### 6.1 Cleared safe combined stack
+
+`#9 Absorbed MLA` + `#1 Ternary` (with `Q4_G64`/`MXFP4_G32` `kv_b`) + `#5 Adaptive Top-K` (fixed/clamped `p_thresh`) + `#8 kv_lightweight_proj` + explicit absolute-position RoPE **only**.
+
+| Rule | Evidence |
+|---|---|
+| **HARD BAN: do not ternarize `kv_b`** (keep Q4/MXFP4) | #9 needle `kv_b` Q4 `min_cos=0.9949` vs ternary `0.8671` (heldout_report §2, §3.2.4) |
+| **HARD BAN: unclamped `EMAThresholdController`** for #5 (killed: collapses on `MR-005` phase-shift, `p=0.15`, `K=1.0`) | Use fixed calibrated `p_thresh = 0.6656` or clamp `p_thresh >= p_min`; EXP-005 `C=9` if speculating (`M=4/8` disjoint unions hit 23.5–48.0 experts) |
+| **HARD BAN: `#8 kv_omit` and `#8 kv_stale_copy`** (`KILLED_BY_ADVERSARIAL`, `FAIL_KV_COHERENCE`) | 22/22 probes FAIL; `kv_omit` `sk_K_cos=0.0000`, slot alignment broken; `kv_stale_copy` `sk_K_cos=0.2909` |
+| #8 allowed mode: `kv_lightweight_proj` only, with absolute RoPE | 22/22 probes + 27/27 slots PASS, 2K `2048->2052`, 4K `4096->4100` |
+| #1 caveat | FP16 LUT overflows if `abs(x) >= 21,835` (`HN-06b`; safe for post-RMSNorm) |
+
+Safe stack 4K: **483.48 MB/tok** (`+419.48%` cap vs DS decompressed baseline). Worst-case MoE `K=4.0`: 519.22 MB/tok, 8.53% shrinkage; full `K=6.0`: 590.71 MB/tok, 22.48% shrinkage (both under the 50% kill rule). `CPU_VERIFIED`.
+
+### 6.2 Cycle 1 survivors
+
+| Cand | Mechanism | Bytes/tok | AL-4 CPU A5 verdict | Constraint |
+|---|---|---|---|---|
+| **#10a** | Two-Stage LM Head: `r=256` Q4 SVD coarse + Q4 top-2048 Stage-2, hybrid logits (0 extra DRAM bytes) | **17.40 MB/tok** (17,399,808 B; −85.25% vs full Q4 LM head 117,964,800 B) | `CPU_VERIFIED` **CONDITIONAL**: 8/8 shapes `worst_abs=0.0`; power-law spectrum (`r`-energy 93.6%) top-1 100.0%, `D_KL=0.00974`; collapses on moderate (54.5%: top-1 80.5%, `D_KL=0.0559`) and flat MP (12.5%: top-1 24.2%, `D_KL=0.1084`) | **Gated on real `lm_head.weight` top-256 SVD energy `>= 85%` on M1**; if < 85% (or real M4 `dPPL > +3%`) KILL 10a and ship 10b. Real SVD energy `PENDING_M1`. |
+| **#10b** | Two-Stage LM Head: EXP-010 ternary coarse + Q4 top-2048 Stage-2, hybrid logits | **47.62 MB/tok** (47,620,096 B; −59.63%) | `CPU_VERIFIED` **PASS (unconditional on CPU)**: 8/8 shapes `worst_abs=0.0`; flat MP recall 100.0%, top-1 100.0%, `D_KL=0.03044 <= 0.035`. Caveat: 50× outlier tail `D_KL=0.734` | Robust fallback |
+| **#11** | Split-Precision Quantized Latent MLA KV: `q4_g64` primary (416 B/L/tok), `mxfp4_g32` secondary (400 B), `q8_g64` quality fallback (672 B); `k_pe` strictly FP16 | #9 FP16 = 1,152 B/L/tok | `q8_g64`: `CPU_VERIFIED` **UNCONDITIONAL PASS** (76/76, worst_abs 3.29e-3; 4/4 heavy-tailed). `q4_g64`/`mxfp4_g32`: **PASS** on bytes and needle (22/22 + #8 lw, 100.0% exact), but 4-bit noise exceeds `1e-2` on 11/76 (`q4`) and 14/76 (`mxfp4`) shapes | Mandatory **16-head-shared `c_KV` TG dequant + FP16 inner accumulation**. Wire `q4_g64` primary with `q8_g64` fallback ready if real M4 `dPPL > +3%` |
+
+### 6.3 Combined stack byte ledger (analytical byte accounting, `CPU_VERIFIED`; roofline tok/s, GPU `PENDING_M1`)
+
+From `portfolio.md` §2 (4K operating context):
+
+| Configuration | 4K MB/tok | 100% (68.25 GB/s) | 67.0% (45.73 GB/s) | 54.0% | 43.6% |
+|---|---|---|---|---|---|
+| DS baseline (decompressed KV) | 2,511.59 | 27.17 | 18.21 | 14.67 | 11.85 |
+| Safe stack (`#9 + #1(kv_b Q4) + #5 + #8 lw`) | 483.48 | 141.16 | 94.58 | 76.23 | 61.55 |
+| **Safe stack + #10a + #11 (`q4_g64`)** | **322.62** | 211.55 | 141.74 | 114.24 | 92.24 |
+| Safe stack + #10b + #11 (`q4_g64`) | 352.84 | 193.43 | 129.60 | 104.45 | 84.34 |
+| Fallback stack (Q4 shared experts) | 638.68 | 106.86 | 71.60 | 57.70 | 46.59 |
+| **Fallback + #10a + #11 (`q4_g64`)** | **477.83** | 142.83 | 95.70 | 77.13 | 62.28 |
+
+All tok/s columns are roofline projections from byte counts, not measurements. These stacks are now in the engine's `model_runner` Mode 4 ledger, with different byte totals (see §4.1, discrepancy D2).
+
+### 6.4 Kills & bans (AL-4 / AL-0)
+
+| Item | Ruling |
+|---|---|
+| #8 `kv_omit` | `KILLED_BY_ADVERSARIAL` (`FAIL_KV_COHERENCE`); never wire |
+| #8 `kv_stale_copy` | `KILLED_BY_ADVERSARIAL` (`FAIL_KV_COHERENCE`); never wire |
+| #5 unclamped `EMAThresholdController` | `KILLED_BY_ADVERSARIAL` (collapses on `MR-005` phase-shift) |
+| Ternarized `kv_b` | BAN (keep Q4/MXFP4) |
+| #11 naive FP32 + per-head dequant | KILLED at `GATE A1-C1` (roofline) |
+| #3 Low-rank binary | KILL ON QUALITY (pre-check) |
+| #4 Tropical attention | KILL (FLOPs-only) |
+| #6 Retrieval skip | KILL on DS @ 2K; parked on DS @ 4K; survives on Qwen dense only |
+| #7 Cross-request KV reuse | KILL for decode (prefill-only) |
+| #10a | Not killed; conditional on the SVD energy gate (else KILL and ship 10b) |
+
+Fallback to #1 if ternary misses quality: #2 2:4 (`CPU_VERIFIED` PASS, mutually exclusive with #1).
+
+**Mandatory `PENDING_M1` gates before any promotion** (heldout_report §4): base M1 `N >= 256` tokens × 20 runs over 2 Detroit calendar days with `CoV < 5%`; real-checkpoint M4 `dPPL <= +3%`; real 2K/4K KV-coherence needle `>= 95%` exact match; MLX #3852 `M >= 3` cliff check.
+
+**M1 hardware risk register** (portfolio §3): (1) ternary unpack/ALU risk, so a mandatory M1 CI A/B of #1 Ternary vs `Q4_G64`/`MXFP4_G32`; Cycle 2 seed #12 = non-LUT shift-mask 2/3-bit GEMV. (2) base-M1 q4 MLA KV regression risk, so a mandatory M1 CI A/B of `#11 q4_g64` vs `q8_g64` (`AI=51.81`) vs `#9 FP16`. (3) stay `< 11.5 GB` GPU-wireable RAM.
+
+### 6.5 Validation tooling for Cycle 1 (Integrator)
+
+| Item | What changed | State |
+|---|---|---|
+| `.github/workflows/m1-ci.yml` | Compiles standalone #10/#11 shaders when absent from `engine/`; A/B hooks in `engine-ci` now call the exact `engine_host` flags `--ab-ternary-vs-q4`, `--ab-mla-kv`, `--ab-lm-head-gate`, `--m1-ci-ab` and record `M1_CI_AB` lines; 10a SVD gate step in `qwen3-8b-4bit` (informational) and `moe-16b` (real DeepSeek-V2-Lite) | `yaml.safe_load` OK; never run on GitHub, so no `CI_MEASURED_M1` result |
+| `tools/lm_head_svd_gate.py` | Top-256 SVD energy ratio of `lm_head.weight` / tied `embed_tokens.weight`; handles F16/BF16/F32 and MLX affine/mxfp4 packed weights; reports `PASS` / `FALLBACK_TO_10B` / `SKIP_*` | Tested on synthetic checkpoints only (`CPU_VERIFIED`); no real checkpoint is on this box |
+| `run_local_metal_check.sh` | Checks #10/#11 shaders (engine or standalone); runs the exact A/B flags and prints `M1_CI_AB` lines; `--check-svd MODEL_DIR` | `bash -n` OK; Linux run only |

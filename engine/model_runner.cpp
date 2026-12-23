@@ -445,6 +445,11 @@ struct TinyModel {
 // =============================================================================
 // Mode 2: Full DeepSeek-V2-Lite 16B-A2.4B Architecture Byte-Ledger Accounting
 // =============================================================================
+// Enforces AL-4 hard bans:
+//   - kv_b_fmt MUST be Q4G64_4P5BPW or MXFP4_G32_4P25BPW (NEVER TERNARY160).
+//   - Layer skipping uses #8 kv_lightweight_proj ONLY (kv_omit/kv_stale_copy BANNED):
+//     layer 0 and final layer (26) are protected; skipped layers still run kv_a +
+//     explicit absolute-position RoPE + KV write (full 27/27 KV slot alignment).
 
 TokenByteLedger account_deepseek_v2_lite(
     const std::string& label,
@@ -452,8 +457,18 @@ TokenByteLedger account_deepseek_v2_lite(
     WeightFormat moe_fmt,
     WeightFormat attn_shared_fmt,
     KvCacheFormat kv_fmt,
-    double avg_active_k)
+    double avg_active_k,
+    WeightFormat kv_b_fmt        = WeightFormat::Q4G64_4P5BPW,
+    LmHeadFormat lm_fmt          = LmHeadFormat::DENSE_Q4_G64,
+    uint32_t n_skipped_lw_layers = 0u,
+    WeightFormat shared_ffn_fmt  = WeightFormat::Q4G64_4P5BPW,
+    bool use_distinct_shared_fmt = false)
 {
+    std::string reason;
+    if (!validate_kv_b_weight_format(kv_b_fmt, &reason)) {
+        throw std::invalid_argument(reason);
+    }
+
     // Exact DeepSeek-V2-Lite 16B-A2.4B architecture constants
     constexpr uint32_t n_layers     = 27;
     constexpr uint32_t d_model      = 2048;
@@ -472,63 +487,76 @@ TokenByteLedger account_deepseek_v2_lite(
     constexpr uint32_t kvb_out      = n_heads * (d_nope + d_v); // 4096
     constexpr uint32_t o_in         = n_heads * d_v;            // 2048
 
+    const WeightFormat eff_shared_fmt = use_distinct_shared_fmt ? shared_ffn_fmt : attn_shared_fmt;
+    const uint32_t max_skippable = n_layers - 2u; // protect layer 0 and layer 26
+    const uint32_t n_skip = std::min(n_skipped_lw_layers, max_skippable);
+    const uint32_t active_moe_layers = (n_layers - 1u) - n_skip;
+
     TokenByteLedger ledger{};
     ledger.label   = label;
     ledger.seq_len = seq_len;
 
     const uint32_t k_lo = static_cast<uint32_t>(std::floor(avg_active_k));
     const uint32_t k_hi = static_cast<uint32_t>(std::ceil(avg_active_k));
-    const uint32_t n_hi = static_cast<uint32_t>(std::lround((avg_active_k - static_cast<double>(k_lo)) * 26.0));
+    const uint32_t n_hi = static_cast<uint32_t>(std::lround(
+        (avg_active_k - static_cast<double>(k_lo)) * static_cast<double>(active_moe_layers)));
+
+    uint32_t active_moe_seen = 0u;
+    const uint64_t kv_b_tok = kv_bytes_per_layer_tok(kv_fmt);
 
     for (uint32_t l = 0; l < n_layers; ++l) {
         LayerByteLedger ll{};
         ll.layer_idx = l;
         ll.is_moe    = (l > 0);
 
-        // Attention / MLA projection weights
+        // #8 kv_lightweight_proj: skip middle MoE layers [1..n_skip] (layer 0 & 26 protected)
+        const bool is_skipped = (l >= 1u && l <= n_skip);
+        if (is_skipped) {
+            ll.is_skipped_lw_kv = true;
+            // Lightweight KV projection ONLY: RMSNorm + w_kv_a + explicit abs-pos RoPE + KV write
+            ll.attn_weight_bytes   += matrix_weight_bytes(kva_out, d_model, attn_shared_fmt);
+            ll.router_norm_bytes   += static_cast<uint64_t>(d_model + d_c) * 2ull;
+            ll.kv_bytes_read        = 0ull;
+            ll.kv_bytes_written     = kv_b_tok;
+            ll.activation_bytes_rw += static_cast<uint64_t>(d_model + kva_out) * 2ull;
+            ll.dispatch_count      += 3u; // norm + kv_a + abs-RoPE/kv_append
+            ledger.add_layer(ll);
+            continue;
+        }
+
+        // Active layer: full attention / MLA projections (kv_b strictly non-ternary!)
         ll.attn_weight_bytes += matrix_weight_bytes(q_out,   d_model, attn_shared_fmt); // w_q
         ll.attn_weight_bytes += matrix_weight_bytes(kva_out, d_model, attn_shared_fmt); // w_kv_a
-        ll.attn_weight_bytes += matrix_weight_bytes(kvb_out, d_c,     attn_shared_fmt); // w_kv_b (W_UK + W_UV)
+        ll.attn_weight_bytes += matrix_weight_bytes(kvb_out, d_c,     kv_b_fmt);        // w_kv_b (Q4/MXFP4 ONLY)
         ll.attn_weight_bytes += matrix_weight_bytes(d_model, o_in,    attn_shared_fmt); // w_o
 
         // Norms (input + kv_a + post_attn) in FP16
         ll.router_norm_bytes += static_cast<uint64_t>(d_model + d_c + d_model) * 2ull;
 
-        // KV cache read & write per layer
-        if (kv_fmt == KvCacheFormat::MLA_ABSORBED_FP16) {
-            const uint64_t elems = d_c + d_r; // 576
-            ll.kv_bytes_read    = static_cast<uint64_t>(seq_len) * elems * 2ull;
-            ll.kv_bytes_written = elems * 2ull;
-            ll.dispatch_count  += 9;
-        } else if (kv_fmt == KvCacheFormat::STANDARD_FP16_DECOMP) {
-            const uint64_t elems = n_heads * (d_nope + d_r + d_v); // 5120
-            ll.kv_bytes_read    = static_cast<uint64_t>(seq_len) * elems * 2ull;
-            ll.kv_bytes_written = elems * 2ull;
-            ll.dispatch_count  += 8;
-        } else {
-            const uint64_t elems = n_heads * 128u * 2u; // 4096
-            ll.kv_bytes_read    = static_cast<uint64_t>(seq_len) * elems * 2ull;
-            ll.kv_bytes_written = elems * 2ull;
-            ll.dispatch_count  += 8;
-        }
+        // KV cache read & write per active layer
+        ll.kv_bytes_read    = static_cast<uint64_t>(seq_len) * kv_b_tok;
+        ll.kv_bytes_written = kv_b_tok;
+        ll.dispatch_count  += (kv_fmt == KvCacheFormat::STANDARD_FP16_DECOMP ||
+                               kv_fmt == KvCacheFormat::STANDARD_FP16_MHA128) ? 8u : 9u;
 
         // FFN / MoE
         if (l == 0) {
-            ll.ffn_shared_bytes += 2ull * matrix_weight_bytes(inter_dense, d_model, attn_shared_fmt)
-                                 + matrix_weight_bytes(d_model, inter_dense, attn_shared_fmt);
-            ll.dispatch_count += 5;
+            ll.ffn_shared_bytes += 2ull * matrix_weight_bytes(inter_dense, d_model, eff_shared_fmt)
+                                 + matrix_weight_bytes(d_model, inter_dense, eff_shared_fmt);
+            ll.dispatch_count += 5u;
             ll.activation_bytes_rw += static_cast<uint64_t>(d_model * 6u + inter_dense * 3u) * 2ull;
         } else {
-            const uint32_t k_t = ((l - 1u) < n_hi) ? k_hi : k_lo;
+            const uint32_t k_t = (active_moe_seen < n_hi) ? k_hi : k_lo;
+            ++active_moe_seen;
             ll.active_k = k_t;
             ll.router_norm_bytes += static_cast<uint64_t>(n_experts) * d_model * 2ull;
             const uint32_t sh_inter = n_shared * inter_moe;
-            ll.ffn_shared_bytes += 2ull * matrix_weight_bytes(sh_inter, d_model, attn_shared_fmt)
-                                 + matrix_weight_bytes(d_model, sh_inter, attn_shared_fmt);
+            ll.ffn_shared_bytes += 2ull * matrix_weight_bytes(sh_inter, d_model, eff_shared_fmt)
+                                 + matrix_weight_bytes(d_model, sh_inter, eff_shared_fmt);
             ll.ffn_routed_bytes += static_cast<uint64_t>(k_t) * (
                 2ull * matrix_weight_bytes(inter_moe, d_model, moe_fmt)
               + matrix_weight_bytes(d_model, inter_moe, moe_fmt));
-            ll.dispatch_count += 8;
+            ll.dispatch_count += 8u;
             ll.activation_bytes_rw += static_cast<uint64_t>(
                 d_model * (6u + k_t) + sh_inter * 2u + inter_moe * k_t * 2u) * 2ull;
         }
@@ -536,13 +564,12 @@ TokenByteLedger account_deepseek_v2_lite(
         ledger.add_layer(ll);
     }
 
-    // Embedding row + final RMSNorm + LM head (Q4G64 for output quality)
+    // Embedding row + final RMSNorm + LM head (#10a / #10b / dense Q4_G64)
     ledger.embed_lmhead_bytes = static_cast<uint64_t>(d_model) * 4ull
-                              + matrix_weight_bytes(vocab_size, d_model, WeightFormat::Q4G64_4P5BPW);
-    ledger.dispatch_count += 2;
+                              + lm_head_weight_bytes(vocab_size, d_model, lm_fmt);
+    ledger.dispatch_count += (lm_fmt == LmHeadFormat::DENSE_Q4_G64) ? 2u : 4u;
     return ledger;
 }
-
 
 // =============================================================================
 // Mode 3: OCP MXFP4 (4.25 bpw) vs MLX Q4_G64 (4.50 bpw) Byte-Ledger Comparison
@@ -551,25 +578,24 @@ void print_mxfp4_comparison() {
     std::printf("\n[Mode 3] OCP MXFP4 (17 B / 32 weights = 4.25 bpw) vs MLX Q4_G64 (36 B / 64 weights = 4.50 bpw)\n");
     std::printf("         Nominal weight-byte ratio MXFP4/Q4_G64 = 4.25/4.50 = %.6f  => %+.2f%% weight bytes\n",
                 4.25 / 4.50, 100.0 * (4.25 / 4.50 - 1.0));
-    std::printf("         DeepSeek-V2-Lite 16B-A2.4B, MLA-576 FP16 KV. LM head + router/norms stay Q4_G64/FP16 in every row (so full-model dW is slightly above -5.56%%).\n");
 
     struct Row { const char* name; TokenByteLedger l; };
     const uint32_t contexts[2] = {1024u, 4096u};
     for (uint32_t L : contexts) {
         std::vector<Row> rows;
-        auto add = [&](const char* name, WeightFormat moe, WeightFormat attn, double k) {
-            rows.push_back({name, account_deepseek_v2_lite(name, L, moe, attn, KvCacheFormat::MLA_ABSORBED_FP16, k)});
+        auto add = [&](const char* name, WeightFormat moe, WeightFormat attn, WeightFormat kvb, double k) {
+            rows.push_back({name, account_deepseek_v2_lite(name, L, moe, attn, KvCacheFormat::MLA_ABSORBED_FP16, k, kvb)});
         };
-        add("Q4G64 all, K=6",                    WeightFormat::Q4G64_4P5BPW,     WeightFormat::Q4G64_4P5BPW,     6.0);
-        add("MXFP4 attn/shared/dense/kv_b, MoE Q4G64, K=6", WeightFormat::Q4G64_4P5BPW, WeightFormat::MXFP4_G32_4P25BPW, 6.0);
-        add("MXFP4 full (all weights), K=6",     WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 6.0);
-        add("Q4G64 all + AdaptiveK K=3.0",       WeightFormat::Q4G64_4P5BPW,     WeightFormat::Q4G64_4P5BPW,     3.0);
-        add("MXFP4 attn/shared + MoE Q4G64 + AdaptiveK K=3.0", WeightFormat::Q4G64_4P5BPW, WeightFormat::MXFP4_G32_4P25BPW, 3.0);
-        add("MXFP4 full + MLA-576 + AdaptiveK K=3.0", WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 3.0);
-        add("MXFP4 attn/shared + Tern160 MoE + AdaptiveK K=3.0", WeightFormat::TERNARY160_1P8BPW, WeightFormat::MXFP4_G32_4P25BPW, 3.0);
+        add("Q4G64 all, K=6",                                  WeightFormat::Q4G64_4P5BPW,     WeightFormat::Q4G64_4P5BPW,     WeightFormat::Q4G64_4P5BPW,     6.0);
+        add("MXFP4 attn/shared/dense/kv_b, MoE Q4G64, K=6",    WeightFormat::Q4G64_4P5BPW,     WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 6.0);
+        add("MXFP4 full (all weights), K=6",                   WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 6.0);
+        add("Q4G64 all + AdaptiveK K=3.0",                     WeightFormat::Q4G64_4P5BPW,     WeightFormat::Q4G64_4P5BPW,     WeightFormat::Q4G64_4P5BPW,     3.0);
+        add("MXFP4 attn/shared/kv_b + MoE Q4G64 + K=3.0",      WeightFormat::Q4G64_4P5BPW,     WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 3.0);
+        add("MXFP4 full + MLA-576 + AdaptiveK K=3.0",          WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 3.0);
+        add("MXFP4 attn/shared/kv_b + Tern160 MoE + K=3.0",    WeightFormat::TERNARY160_1P8BPW, WeightFormat::MXFP4_G32_4P25BPW, WeightFormat::MXFP4_G32_4P25BPW, 3.0);
 
         std::printf("  --- context L=%u ---\n", L);
-        std::printf("  %-56s | %9s | %9s | %9s | %9s | %9s | %8s | %7s | %7s | %7s\n",
+        std::printf("  %-52s | %9s | %9s | %9s | %9s | %9s | %8s | %7s | %7s | %7s\n",
                     "regime", "attn MB", "sh/dns MB", "routed MB", "W MB", "Tot MB", "dW vs Q4", "t/s@67", "t/s@54", "t/s@43.6");
         const TokenByteLedger& base6 = rows[0].l;
         const TokenByteLedger& base3 = rows[3].l;
@@ -577,7 +603,7 @@ void print_mxfp4_comparison() {
             const TokenByteLedger& l = rows[i].l;
             const TokenByteLedger& base = (i < 3) ? base6 : base3;
             const double dw = 100.0 * (static_cast<double>(l.total_weight_bytes()) / static_cast<double>(base.total_weight_bytes()) - 1.0);
-            std::printf("  %-56s | %9.2f | %9.2f | %9.2f | %9.2f | %9.2f | %+7.2f%% | %7.1f | %7.1f | %7.1f | M1_TIMING=PENDING_M1\n",
+            std::printf("  %-52s | %9.2f | %9.2f | %9.2f | %9.2f | %9.2f | %+7.2f%% | %7.1f | %7.1f | %7.1f | M1_TIMING=PENDING_M1\n",
                         rows[i].name,
                         static_cast<double>(l.attn_weight_bytes) / 1e6,
                         static_cast<double>(l.ffn_shared_bytes) / 1e6,
@@ -586,20 +612,79 @@ void print_mxfp4_comparison() {
                         static_cast<double>(l.total_bytes()) / 1e6,
                         dw, l.tok_s_67(), l.tok_s_54(), l.tok_s_436());
         }
-        // Standalone: bytes of the MXFP4-eligible (attention incl. kv_b + shared/dense FFN) subset
-        const double attn_q4 = static_cast<double>(base6.attn_weight_bytes);
-        const double attn_mx = static_cast<double>(rows[1].l.attn_weight_bytes);
-        const double sh_q4 = static_cast<double>(base6.ffn_shared_bytes);
-        const double sh_mx = static_cast<double>(rows[1].l.ffn_shared_bytes);
-        std::printf("  Standalone MXFP4 subset @L=%u: attention incl. kv_b %.2f -> %.2f MB (%+.2f%%); dense-L0 + shared experts %.2f -> %.2f MB (%+.2f%%)\n",
-                    L, attn_q4 / 1e6, attn_mx / 1e6, 100.0 * (attn_mx / attn_q4 - 1.0),
-                    sh_q4 / 1e6, sh_mx / 1e6, 100.0 * (sh_mx / sh_q4 - 1.0));
-        std::printf("  Total bytes/token vs same-K Q4_G64 baseline @L=%u: MXFP4-full K=6 %+.2f%%; MXFP4-full + AdaptiveK K=3.0 vs Q4G64 K=3.0 %+.2f%%\n",
-                    L,
-                    100.0 * (static_cast<double>(rows[2].l.total_bytes()) / static_cast<double>(base6.total_bytes()) - 1.0),
-                    100.0 * (static_cast<double>(rows[5].l.total_bytes()) / static_cast<double>(base3.total_bytes()) - 1.0));
     }
-    std::printf("  (dW vs Q4 = weight-bytes change against the Q4_G64 row with the same K_t. All M1 timings PENDING_M1.)\n");
+}
+
+// =============================================================================
+// Mode 4: Cycle 1 Cleared Combined Stack Ledger (GATE A5-C1 CPU | PASS)
+//   - #9 Absorbed MLA + #1 Ternary (kv_b strictly Q4_G64 or MXFP4_G32)
+//   - #5 Adaptive Top-K (fixed calibrated p_thresh=0.6656 / clamped p_min, K=3.0)
+//   - #8 Dynamic Layer Skip (kv_lightweight_proj ONLY, 7/27 skipped, 20 active)
+//   - #11 Split-Precision Quantized Latent MLA KV (q4_g64 / mxfp4_g32 / q8_g64, FP16 k_pe)
+//   - #10a (r=256 Q4 SVD, >=85% M1 gate) & #10b (EXP-010 Ternary, unconditional)
+// =============================================================================
+void print_cycle1_combined_stack() {
+    std::printf("\n[Mode 4] Cycle 1 Cleared Combined Stack Ledger (GATE A5-C1 CPU | PASS, 20 active + 7 #8 kv_lw layers)\n");
+    std::printf("         Guards active: kv_omit/kv_stale_copy BANNED | kv_b NEVER ternarized | unclamped EMA BANNED | k_pe STRICT FP16\n");
+    std::printf("----------------------------------------------------------------------------------------------------\n");
+
+    const uint32_t contexts[2] = {1024u, 4096u};
+    for (uint32_t L : contexts) {
+        std::vector<TokenByteLedger> rows;
+        // Safe stack: Ternary160 routed + attn/shared, kv_b strictly Q4_G64 (or MXFP4_G32), 7/27 skipped (#8 kv_lw), K=3.0
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe: #9+#1(kv_b=Q4)+#5+#8lw (FP16 KV, Q4 LM)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_ABSORBED_FP16, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::DENSE_Q4_G64, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe + #11(Q4 416B) + #10a(SVD 17.4MB)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q4_G64, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::TWO_STAGE_10A_SVD, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe + #11(MXFP4 400B) + #10a(SVD 17.4MB)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_MXFP4_G32, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::TWO_STAGE_10A_SVD, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe + #11(Q8 672B fb) + #10a(SVD 17.4MB)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q8_G64, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::TWO_STAGE_10A_SVD, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe + #11(Q4 416B) + #10b(Tern 47.6MB)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q4_G64, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::TWO_STAGE_10B_TERNARY, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe(kv_b=MXFP4) + #11(Q4) + #10a(SVD)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q4_G64, 3.0,
+            WeightFormat::MXFP4_G32_4P25BPW, LmHeadFormat::TWO_STAGE_10A_SVD, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Safe(kv_b=MXFP4) + #11(Q4) + #10b(Tern)", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q4_G64, 3.0,
+            WeightFormat::MXFP4_G32_4P25BPW, LmHeadFormat::TWO_STAGE_10B_TERNARY, 7u));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Fallback(sh=Q4,kv_b=Q4) + #11(Q4) + #10a", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q4_G64, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::TWO_STAGE_10A_SVD, 7u,
+            WeightFormat::Q4G64_4P5BPW, true));
+        rows.push_back(account_deepseek_v2_lite(
+            "C1-Fallback(sh=Q4,kv_b=Q4) + #11(Q4) + #10b", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW,
+            KvCacheFormat::MLA_QUANT_Q4_G64, 3.0,
+            WeightFormat::Q4G64_4P5BPW, LmHeadFormat::TWO_STAGE_10B_TERNARY, 7u,
+            WeightFormat::Q4G64_4P5BPW, true));
+
+        for (const auto& r : rows) {
+            r.print_summary_line();
+        }
+        std::printf("----------------------------------------------------------------------------------------------------\n");
+    }
 }
 
 } // namespace
@@ -668,6 +753,7 @@ int main() {
 
     // -------------------------------------------------------------------------
     // Mode 2: Full DeepSeek-V2-Lite 16B-A2.4B Architecture Accounting & Sweep
+    //   NOTE: Regime C3 FIXED per AL-4 hard ban — kv_b stays Q4_G64 (NEVER ternary).
     // -------------------------------------------------------------------------
     std::printf("\n[Mode 2] DeepSeek-V2-Lite 16B-A2.4B (27L, d=2048, inter=1408, E=64, sh=2, MLA 576) Byte-Ledger Sweep\n");
     std::printf("         Apple M1 Peak BW = 68.25 GB/s -> 67%% = 45.73 GB/s | 54%% = 36.86 GB/s | 43.6%% = 29.76 GB/s\n");
@@ -678,25 +764,32 @@ int main() {
         std::vector<TokenByteLedger> rows;
         rows.push_back(account_deepseek_v2_lite(
             "Regime A1: Q4G64 K=6 + Decomp FP16 KV (5120)", L,
-            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::STANDARD_FP16_DECOMP, 6.0));
+            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::STANDARD_FP16_DECOMP, 6.0,
+            WeightFormat::Q4G64_4P5BPW));
         rows.push_back(account_deepseek_v2_lite(
             "Regime A2: Q4G64 K=6 + Std16x128 FP16 (4096)", L,
-            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::STANDARD_FP16_MHA128, 6.0));
+            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::STANDARD_FP16_MHA128, 6.0,
+            WeightFormat::Q4G64_4P5BPW));
         rows.push_back(account_deepseek_v2_lite(
             "Regime B1: Q4G64 K=6 + MLA-576 FP16 KV", L,
-            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 6.0));
+            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 6.0,
+            WeightFormat::Q4G64_4P5BPW));
         rows.push_back(account_deepseek_v2_lite(
             "Regime B2: Q4G64 K=3.0 + MLA-576 FP16 KV", L,
-            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 3.0));
+            WeightFormat::Q4G64_4P5BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 3.0,
+            WeightFormat::Q4G64_4P5BPW));
         rows.push_back(account_deepseek_v2_lite(
             "Regime C1: Tern160 MoE K=6 + MLA-576 KV", L,
-            WeightFormat::TERNARY160_1P8BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 6.0));
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 6.0,
+            WeightFormat::Q4G64_4P5BPW));
         rows.push_back(account_deepseek_v2_lite(
             "Regime C2: Tern160 MoE K=3.0 + MLA-576 KV", L,
-            WeightFormat::TERNARY160_1P8BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 3.0));
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::Q4G64_4P5BPW, KvCacheFormat::MLA_ABSORBED_FP16, 3.0,
+            WeightFormat::Q4G64_4P5BPW));
         rows.push_back(account_deepseek_v2_lite(
-            "Regime C3: Full-Tern160 K=3.0 + MLA-576 KV", L,
-            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW, KvCacheFormat::MLA_ABSORBED_FP16, 3.0));
+            "Regime C3: Full-Tern160(kv_b=Q4) K=3.0 + MLA", L,
+            WeightFormat::TERNARY160_1P8BPW, WeightFormat::TERNARY160_1P8BPW, KvCacheFormat::MLA_ABSORBED_FP16, 3.0,
+            WeightFormat::Q4G64_4P5BPW));
 
         for (const auto& r : rows) {
             r.print_summary_line();
@@ -705,7 +798,8 @@ int main() {
     }
 
     print_mxfp4_comparison();
+    print_cycle1_combined_stack();
 
-    std::printf("All Mode 1 live decode checks & Mode 2 byte-ledger accounting PASSED. M1_TIMING=PENDING_M1\n");
+    std::printf("\nAll Mode 1 live decode checks & Modes 2/3/4 byte-ledger accounting PASSED. M1_TIMING=PENDING_M1\n");
     return 0;
 }

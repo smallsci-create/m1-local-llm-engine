@@ -39,3 +39,11 @@ ci_artifact*/
 
 # --- OS / editor noise ---
 .DS_Store
+
+# --- Cycle 1 ASan / scratch / test binaries ---
+engine/cpu_ref_test_asan
+mke5_backup/
+local-ai-news-scratch/
+lart-sweep/
+custom-algo-lab/a5_results/a5_cand10_cpp
+custom-algo-lab/a5_results/a5_cpp_kernels

@@ -20,6 +20,21 @@
 #      checks, simdgroup-reduction kernels exercised.
 #   6. One-block report separating shader correctness (valid on M1/M2/M3/M4)
 #      from the M1 timing baseline (valid only on bare-metal base M1).
+#   Cycle 1 additions:
+#   - Also compiles the standalone Cycle 1 shaders (#10 two_stage_lm_head_apple7.metal,
+#     #11 mla_quant_latent_apple7.metal under custom-algo-lab/) when they are not yet
+#     present in engine/ (-I engine for q4_types.h; kept out of the engine metallib).
+#   - Runs the M1 CI A/B hooks with the exact engine_host flags (MKE-5 Cycle 1):
+#       $BUILD_DIR/engine_host --ab-ternary-vs-q4   #1  ternary_g160 vs q4_g64 vs mxfp4_g32
+#       $BUILD_DIR/engine_host --ab-mla-kv          #11 c11_q4_g64 / c11_mxfp4_g32 / c11_q8_g64 vs #9 c9_fp16_ref (4K)
+#       $BUILD_DIR/engine_host --ab-lm-head-gate    #10a c10a_svd_q4 (svd_gate_min=0.85) vs #10b c10b_ternary_exp010
+#       $BUILD_DIR/engine_host --m1-ci-ab           all three
+#     Captures the M1_CI_AB|hook=...|variant=...|bytes=...|us=... lines and prints them
+#     in the report. A hook passes only if it exits 0 and prints its expected variants.
+#     On non-macOS hosts the flags are only confirmed present in the source and the
+#     A/B results are PENDING_M1.
+#   - Optional --check-svd <model_dir>: 10a real lm_head.weight (or tied
+#     embed_tokens.weight) top-256 SVD energy >= 85% gate via tools/lm_head_svd_gate.py.
 #
 # Provenance tags:
 #   CPU_VERIFIED    CPU compile/run (no GPU)
@@ -31,7 +46,7 @@
 #                   (correctness valid; NOT an M1 timing baseline)
 #   PENDING_M1      Metal path not executed on Apple Silicon
 #
-# Usage: bash run_local_metal_check.sh [--scratch DIR]
+# Usage: bash run_local_metal_check.sh [--scratch DIR] [--check-svd MODEL_DIR]
 # Exit: 0 all executed checks passed; 1 a check failed; 2 setup error.
 # =============================================================================
 set -uo pipefail
@@ -46,9 +61,12 @@ else
 fi
 
 SCRATCH=""
+SVD_DIR=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --scratch) SCRATCH="$2"; shift 2 ;;
+    --check-svd) [ $# -ge 2 ] || { echo "--check-svd needs MODEL_DIR" >&2; exit 2; }; SVD_DIR="$2"; shift 2 ;;
+    --check-svd=*) SVD_DIR="${1#*=}"; shift ;;
     -h|--help) sed -n '2,36p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
@@ -106,6 +124,10 @@ HOST_BUILD_STATUS="PENDING_M1"; HOST_RUN_STATUS="PENDING_M1"
 HOST_PASS=0; HOST_FAIL=0; HOST_NAN=0
 METAL_DEVICE="n/a"
 OVERALL=0
+C1_STATUS="NOT_CHECKED"; C1_CHECKED=0
+AB_TERNARY_STATUS="NOT_RUN"; AB_KV11_STATUS="NOT_RUN"; AB_LMHEAD_STATUS="NOT_RUN"; AB_ALL_STATUS="NOT_RUN"
+AB_LINES_FILE=""
+SVD_STATUS="NOT_REQUESTED"; SVD_LINE=""
 
 echo "== run_local_metal_check =="
 echo "engine:   $ENGINE"
@@ -216,8 +238,127 @@ else
   fi
 fi
 
+# ---- Cycle 1 standalone #10/#11 shaders (only if not yet in engine/) ------------
+C1_LIST=(
+  "two_stage_lm_head_apple7.metal|$ROOT/custom-algo-lab/arithmetic/two_stage_lm_head/two_stage_lm_head_apple7.metal"
+  "mla_quant_latent_apple7.metal|$ROOT/custom-algo-lab/structure/cand11_quantized_latent_mla_kv/mla_quant_latent_apple7.metal"
+)
+mkdir -p "$SCRATCH/air_c1" "$SCRATCH/c1"
+cp -p "$ENGINE/q4_types.h" "$ENGINE/metal_syntax_stub.h" "$SCRATCH/c1"/ 2>/dev/null
+C1_STATUS="PASS"
+for pair in "${C1_LIST[@]}"; do
+  name="${pair%%|*}"; src="${pair#*|}"; b="${name%.metal}"
+  if [ -f "$ENGINE/$name" ]; then
+    echo "-- Cycle 1 $name: present in engine/ (covered by the engine/*.metal checks above)"
+    continue
+  fi
+  if [ ! -f "$src" ]; then
+    echo "-- Cycle 1 $name: not in engine/ and standalone copy not found ($src)"
+    continue
+  fi
+  C1_CHECKED=$((C1_CHECKED+1))
+  cp -p "$src" "$SCRATCH/c1/$name"
+  if [ "$OS" = "Darwin" ]; then
+    echo "-- [$GPU_TAG] offline Metal compile of standalone Cycle 1 $name (-Wall -Werror)"
+    if xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -I "$ENGINE" -c "$src" -o "$SCRATCH/air_c1/$b.air" >"$LOGS/metal_c1_$b.txt" 2>&1 \
+       && ! grep -qi 'warning' "$LOGS/metal_c1_$b.txt" \
+       && xcrun -sdk macosx metallib "$SCRATCH/air_c1/$b.air" -o "$SCRATCH/air_c1/$b.metallib" >>"$LOGS/metal_c1_$b.txt" 2>&1; then
+      echo "   compiled OK (standalone): $name"
+    else
+      C1_STATUS="FAIL($name)"; OVERALL=1; echo "   COMPILE FAILED (standalone): $name"
+    fi
+    sed 's/^/      /' "$LOGS/metal_c1_$b.txt"
+  else
+    if sed -e 's/#include <metal_stdlib>//' -e 's/\[\[[^]]*\]\]//g' "$SCRATCH/c1/$name" | \
+       "$CXX" -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -Wno-sometimes-uninitialized -I "$SCRATCH/c1" -include metal_syntax_stub.h - >"$LOGS/syntax_c1_$b.txt" 2>&1; then
+      echo "-- [CPU_VERIFIED syntax only] standalone Cycle 1 $name: syntax OK"
+    else
+      C1_STATUS="FAIL($name)"; OVERALL=1; echo "-- standalone Cycle 1 $name: syntax FAIL"; sed 's/^/      /' "$LOGS/syntax_c1_$b.txt"
+    fi
+  fi
+done
+[ "$C1_CHECKED" -eq 0 ] && [ "$C1_STATUS" = "PASS" ] && C1_STATUS="ALL_IN_ENGINE_OR_ABSENT"
+
+# ---- Cycle 1 M1 CI A/B hooks (exact engine_host flags, MKE-5) --------------------
+# BUILD_DIR is the scratch directory that holds the freshly built engine_host.
+BUILD_DIR="$SCRATCH"
+AB_LINES_FILE="$LOGS/M1_CI_AB_lines.txt"; : > "$AB_LINES_FILE"
+ab_flag_in_source() { grep -qF -- "\"$1\"" "$SRC/engine_host.mm"; }
+run_ab() {  # $1 name, $2 flag, $3... expected hook:variant ; prints status on last line
+  local name="$1" flag="$2"; shift 2
+  local out="$LOGS/ab_${name}.txt"
+  if ! ab_flag_in_source "$flag"; then
+    echo "   AB_CHECK|name=$name|flag=$flag|status=NOT_WIRED"
+    echo "NOT_WIRED (engine_host.mm does not accept $flag)"; return 0
+  fi
+  ( cd "$SRC" && "$BUILD_DIR/engine_host" "$flag" ) >"$out" 2>&1
+  local rc=$?
+  sed 's/^/      /' "$out"
+  grep '^M1_CI_AB|' "$out" | sed "s/^/$flag: /" >> "$AB_LINES_FILE"
+  local missing="" hv
+  for hv in "$@"; do
+    grep -qF -- "M1_CI_AB|hook=${hv%%:*}|variant=${hv#*:}|" "$out" || missing="$missing ${hv}"
+  done
+  local n; n="$(grep -c '^M1_CI_AB|' "$out" || true)"
+  local bad; bad="$(grep -ciE '\[FAIL\]|(^|[^a-z])(nan|inf)([^a-z]|$)' "$out" || true)"
+  if [ "$rc" -eq 0 ] && [ -z "$missing" ] && [ "$bad" -eq 0 ]; then
+    echo "   AB_CHECK|name=$name|flag=$flag|status=RAN_PASS|m1_ci_ab_lines=$n"
+    echo "RAN_PASS [$GPU_TAG] ($flag, $n M1_CI_AB lines)"
+  else
+    echo "   AB_CHECK|name=$name|flag=$flag|status=RAN_FAIL|rc=$rc|missing_variants=${missing:-none}|fail_or_nan_lines=$bad"
+    echo "RAN_FAIL(rc=$rc, missing:${missing:-none})"; OVERALL=1
+  fi
+}
+if [ "$OS" = "Darwin" ] && [ "$HOST_BUILD_STATUS" = "PASS" ]; then
+  echo "-- [$GPU_TAG] M1 CI A/B hooks via $BUILD_DIR/engine_host (us/gbs lines are $GPU_TAG)"
+  AB_TERNARY_STATUS="$(run_ab ternary_vs_q4 --ab-ternary-vs-q4 \
+      ternary_vs_q4:q4_g64 ternary_vs_q4:mxfp4_g32 ternary_vs_q4:ternary_g160 | tail -n1)"
+  AB_KV11_STATUS="$(run_ab mla_kv_4k --ab-mla-kv \
+      mla_kv_4k:c11_q4_g64 mla_kv_4k:c11_mxfp4_g32 mla_kv_4k:c11_q8_g64 mla_kv_4k:c9_fp16_ref | tail -n1)"
+  AB_LMHEAD_STATUS="$(run_ab lm_head_gate --ab-lm-head-gate \
+      lm_head_gate:c10a_svd_q4 lm_head_gate:c10b_ternary_exp010 | tail -n1)"
+  AB_ALL_STATUS="$(run_ab m1_ci_ab_all --m1-ci-ab \
+      ternary_vs_q4:q4_g64 ternary_vs_q4:mxfp4_g32 ternary_vs_q4:ternary_g160 \
+      mla_kv_4k:c11_q4_g64 mla_kv_4k:c11_mxfp4_g32 mla_kv_4k:c11_q8_g64 mla_kv_4k:c9_fp16_ref \
+      lm_head_gate:c10a_svd_q4 lm_head_gate:c10b_ternary_exp010 | tail -n1)"
+  # run_ab executes in a command-substitution subshell, so propagate failures here.
+  for st in "$AB_TERNARY_STATUS" "$AB_KV11_STATUS" "$AB_LMHEAD_STATUS" "$AB_ALL_STATUS"; do
+    case "$st" in RAN_FAIL*|NOT_WIRED*) OVERALL=1 ;; esac
+  done
+elif [ "$OS" = "Darwin" ]; then
+  AB_TERNARY_STATUS="NOT_RUN (engine_host build failed)"; AB_KV11_STATUS="$AB_TERNARY_STATUS"
+  AB_LMHEAD_STATUS="$AB_TERNARY_STATUS"; AB_ALL_STATUS="$AB_TERNARY_STATUS"
+else
+  present=""; missing=""
+  for fl in --ab-ternary-vs-q4 --ab-mla-kv --ab-lm-head-gate --m1-ci-ab; do
+    if ab_flag_in_source "$fl"; then present="$present $fl"; else missing="$missing $fl"; fi
+  done
+  echo "-- [PENDING_M1] M1 CI A/B hooks: Metal host cannot run on $OS; flags present in engine_host.mm:${present:- none}"
+  [ -n "$missing" ] && echo "   WARNING: flags missing from engine_host.mm:$missing"
+  src_note="flags in source:${present:- none}"
+  [ -n "$missing" ] && src_note="MISSING flags:$missing"
+  AB_TERNARY_STATUS="PENDING_M1 (needs Apple Silicon Metal host; $src_note)"
+  AB_KV11_STATUS="$AB_TERNARY_STATUS"; AB_LMHEAD_STATUS="$AB_TERNARY_STATUS"; AB_ALL_STATUS="$AB_TERNARY_STATUS"
+fi
+
+# ---- Optional 10a SVD energy gate ---------------------------------------------
+if [ -n "$SVD_DIR" ]; then
+  if [ -f "$ROOT/tools/lm_head_svd_gate.py" ]; then
+    svd_label="CPU_VERIFIED"
+    [ "$OS" = "Darwin" ] && svd_label="$GPU_TAG"
+    echo "-- [$svd_label compute on checkpoint] 10a lm_head top-256 SVD energy >= 85% gate: $SVD_DIR"
+    python3 "$ROOT/tools/lm_head_svd_gate.py" "$SVD_DIR" --label "$svd_label" --json-out "$LOGS/svd_gate_10a.json" >"$LOGS/svd_gate_10a.txt" 2>&1
+    SVD_LINE="$(grep -m1 '^SVD_GATE_10a|' "$LOGS/svd_gate_10a.txt" || true)"
+    SVD_STATUS="$(printf '%s' "$SVD_LINE" | sed -n 's/.*|status=\([^|]*\)|.*/\1/p')"
+    [ -n "$SVD_STATUS" ] || SVD_STATUS="ERROR"
+    sed 's/^/      /' "$LOGS/svd_gate_10a.txt"
+  else
+    SVD_STATUS="SKIPPED(tools/lm_head_svd_gate.py missing)"
+  fi
+fi
+
 # ---- 6. report ----------------------------------------------------------------
-if [ "$OS" = "Darwin" ] && [ "$HOST_RUN_STATUS" = "PASS" ] && [ "$SHADER_COMPILE_STATUS" = "PASS" ]; then
+if [ "$OS" = "Darwin" ] && [ "$HOST_RUN_STATUS" = "PASS" ] && [ "$SHADER_COMPILE_STATUS" = "PASS" ] && [[ "$C1_STATUS" != FAIL* ]]; then
   CORRECTNESS="PASS [$GPU_TAG] - shader correctness valid on M1/M2/M3/M4"
 elif [ "$OS" = "Darwin" ]; then
   CORRECTNESS="FAIL [$GPU_TAG]"
@@ -251,6 +392,18 @@ echo " offline metal compile: $SHADER_COMPILE_STATUS (warnings in $SHADER_WARN f
 echo " linux MSL syntax     : $SYNTAX_STATUS"
 echo " engine_host build    : $HOST_BUILD_STATUS"
 echo " engine_host run      : $HOST_RUN_STATUS (PASS lines=$HOST_PASS, FAIL lines=$HOST_FAIL, NaN/Inf lines=$HOST_NAN)"
+echo " cycle1 #10/#11 stdalone: $C1_STATUS (standalone shaders checked: $C1_CHECKED)"
+echo " A/B #1 ternary vs Q4/MXFP4      : $AB_TERNARY_STATUS"
+echo " A/B #11 q4 vs q8 vs #9 FP16: $AB_KV11_STATUS"
+echo " A/B #10a SVD vs #10b ternary LM : $AB_LMHEAD_STATUS"
+echo " A/B --m1-ci-ab (all three)      : $AB_ALL_STATUS"
+if [ -s "$AB_LINES_FILE" ]; then
+  echo " M1_CI_AB lines (timings tagged $GPU_TAG; M1 baseline valid only on bare-metal base M1):"
+  sed 's/^/   /' "$AB_LINES_FILE"
+else
+  echo " M1_CI_AB lines       : none captured (A/B execution PENDING_M1 on this host)"
+fi
+echo " 10a SVD energy gate  : $SVD_STATUS ${SVD_LINE}"
 echo "------------------------------------------------------------------"
 echo " SHADER CORRECTNESS   : $CORRECTNESS"
 echo " M1 TIMING BASELINE   : $TIMING"

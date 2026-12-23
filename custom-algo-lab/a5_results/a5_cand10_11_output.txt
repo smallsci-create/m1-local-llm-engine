@@ -1,0 +1,18 @@
+
+=== A5 TEST: CANDIDATE #11 (Quantized Latent MLA KV + #8 kv_lightweight_proj) ===
+  #11 bytes: {'fp16': '1152B(ok=True)', 'q4_g64': '416B(ok=True)', 'mxfp4_g32': '400B(ok=True)', 'q8_g64': '672B(ok=True)'}
+  #11 unaligned dc=513: {'q4_g64': 'CLEAN_REJECT(ValueError)', 'mxfp4_g32': 'CLEAN_REJECT(ValueError)', 'q8_g64': 'CLEAN_REJECT(ValueError)'}
+  #11 [q4_g64   ]: 76_seqxM=65/76 (worst_abs=0.03932, min_cos=0.99507) | 22-probe+#8: exact=22/22 (100.0%, min_cos=0.99574, worst_abs=0.002102)
+      heavy_tailed: {'student_t_df2p5': {'pass': True, 'finite': True, 'max_abs': 0.006652, 'cosine': 0.992626}, 'outlier_50x_1pct': {'pass': False, 'finite': True, 'max_abs': 0.030157, 'cosine': 0.989022}, 'zero_blocks': {'pass': True, 'finite': True, 'max_abs': 0.00198, 'cosine': 0.995815}, 'subnormal_tiny': {'pass': True, 'finite': True, 'max_abs': 0.001973, 'cosine': 0.995815}}
+  #11 [mxfp4_g32]: 76_seqxM=62/76 (worst_abs=0.0694, min_cos=0.98993) | 22-probe+#8: exact=22/22 (100.0%, min_cos=0.992665, worst_abs=0.002588)
+      heavy_tailed: {'student_t_df2p5': {'pass': True, 'finite': True, 'max_abs': 0.009381, 'cosine': 0.986052}, 'outlier_50x_1pct': {'pass': False, 'finite': True, 'max_abs': 0.01707, 'cosine': 0.996274}, 'zero_blocks': {'pass': True, 'finite': True, 'max_abs': 0.003842, 'cosine': 0.991469}, 'subnormal_tiny': {'pass': True, 'finite': True, 'max_abs': 0.003843, 'cosine': 0.991458}}
+  #11 [q8_g64   ]: 76_seqxM=76/76 (worst_abs=0.003286, min_cos=0.99995) | 22-probe+#8: exact=22/22 (100.0%, min_cos=0.999941, worst_abs=0.000203)
+      heavy_tailed: {'student_t_df2p5': {'pass': True, 'finite': True, 'max_abs': 0.000463, 'cosine': 0.999948}, 'outlier_50x_1pct': {'pass': True, 'finite': True, 'max_abs': 0.001342, 'cosine': 0.999979}, 'zero_blocks': {'pass': True, 'finite': True, 'max_abs': 0.000177, 'cosine': 0.999983}, 'subnormal_tiny': {'pass': True, 'finite': True, 'max_abs': 0.000173, 'cosine': 0.999983}}
+
+=== A5 TEST: CANDIDATE #10 (10a SVD vs 10b Ternary Hybrid-Logit Adversarial Spectra) ===
+  #10 [llm_powerlaw_decay    ] (r-energy= 93.6%): 10a recall=100.0% top1=100.0% D_KL=0.00974 | 10b recall= 90.6% top1= 90.6% D_KL=0.03075
+  #10 [moderate_decay        ] (r-energy= 54.5%): 10a recall= 80.5% top1= 80.5% D_KL=0.05590 | 10b recall= 99.2% top1= 99.2% D_KL=0.02996
+  #10 [flat_high_entropy_MP  ] (r-energy= 12.5%): 10a recall= 24.2% top1= 24.2% D_KL=0.10840 | 10b recall=100.0% top1=100.0% D_KL=0.03044
+  #10 [heavy_outlier_noneng  ] (r-energy= 82.3%): 10a recall= 96.9% top1= 96.9% D_KL=0.40539 | 10b recall= 85.2% top1= 85.2% D_KL=0.73431
+
+Saved #10 & #11 A5 results to /workspace/custom-algo-lab/a5_results/a5_cand10_11_results.json in 209.92s

@@ -1,0 +1,3 @@
+C10_BYTES|ok=1|full_q4=117964800|10a_total=17399808(red=85.25%)|10b_total=47620096(red=59.63%,bpw=1.726562)
+C10_SHAPES|pass=8|fail=0|worst_abs=0|worst_comb=0
+C10_EDGES|zero_row:ok=1,fin=1,abs=0|outlier50x:ok=1,fin=1,abs=0|large1024:ok=1,fin=1,abs=0

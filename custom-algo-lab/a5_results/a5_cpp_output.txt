@@ -1,0 +1,26 @@
+Loaded 96 unique shapes
+
+=== CANDIDATE #1: ternary_lut_gemm.h ===
+C1_SHAPES_SUMMARY|pass=96|fail=0|tg_fail=0|worst_abs=0.000522077|worst_rel=0.150118|worst_comb=0.0413933|worst_shape=HS-062|min_bpw=1.7000|max_bpw=8.7742(HS-030)|ho_max_bpw=8.7742|byte_saving_shrinkage_pct=252.65
+--- C1 Numeric Edge Cases ---
+C1_EDGE|HN-01_zero_scale|fp16_lut:ok=1,fin=1,abs=0,rel=0,comb=0|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-02_zero_row|fp16_lut:ok=1,fin=1,abs=0,rel=0,comb=0|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-04_outlier_50x|fp16_lut:ok=1,fin=1,abs=0.0009792,rel=0.003085,comb=0.05909|fp32_lut:ok=1,fin=1,abs=4.768e-07,rel=1.334e-07,comb=1.042e-05
+C1_EDGE|HN-05_subnormal_scale|fp16_lut:ok=1,fin=1,abs=2.241e-07,rel=1.562e-05,comb=2.241e-05|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-06_large_mag_1024|fp16_lut:ok=1,fin=1,abs=0,rel=0,comb=0|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-06b_fp16_lut_overflow_25k|fp16_lut:ok=0,fin=0,abs=0,rel=0,comb=0|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-07_alternating_signs|fp16_lut:ok=1,fin=1,abs=0,rel=0,comb=0|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-08_all_zero_trits|fp16_lut:ok=1,fin=1,abs=0,rel=0,comb=0|fp32_lut:ok=1,fin=1,abs=0,rel=0,comb=0
+C1_EDGE|HN-09_lut_extreme_codes|fp16_lut:ok=1,fin=1,abs=0.0005997,rel=0.05013,comb=0.03535|fp32_lut:ok=1,fin=1,abs=5.96e-08,rel=2.042e-07,comb=4.614e-06
+
+=== CANDIDATE #2: sparse_2to4_q4.h ===
+C2_SHAPES_SUMMARY|pass=96|fail=0|inv_fail=0|worst_abs=1.71593e-06|worst_rel=0.000187381|worst_comb=6.53672e-05|worst_shape=HS-061|min_bpw=3.5000|max_bpw=7.2258(HS-030)|ho_max_bpw=7.2258|byte_saving_shrinkage_pct=372.58
+--- C2 Numeric Edge Cases ---
+C2_EDGE|HN-01_zero_scale_bias|ok=1,fin=1,inv_bad=0,abs=0,rel=0,comb=0
+C2_EDGE|HN-02_zero_row|ok=1,fin=1,inv_bad=0,abs=0,rel=0,comb=0
+C2_EDGE|HN-03_constant_nonzero|ok=1,fin=1,inv_bad=0,abs=7.264e-08,rel=4.976e-08,comb=2.953e-06
+C2_EDGE|HN-04_outlier_50x|ok=1,fin=1,inv_bad=0,abs=9.231e-07,rel=5.442e-06,comb=7.429e-05
+C2_EDGE|HN-05_subnormal_scale|ok=1,fin=1,inv_bad=0,abs=1.461e-09,rel=4.595e-07,comb=1.452e-07
+C2_EDGE|HN-06_large_mag_1024|ok=1,fin=1,inv_bad=0,abs=0,rel=0,comb=0
+C2_EDGE|HN-07_alternating_signs|ok=1,fin=1,inv_bad=0,abs=0,rel=0,comb=0
+C2_EDGE|HN-12_neg_bias_asym|ok=1,fin=1,inv_bad=0,abs=0.0005323,rel=2.891e-06,comb=0.0002781

@@ -518,3 +518,251 @@ Checked read-only: the string "35.5%" does not appear anywhere in `/workspace/cu
 - **Conclusion:** 40.0169% (1,005,060,096 / 2,511,587,584) is the exact 4K byte saving of #9 on physically read bytes. The corresponding throughput cap is 1 / (1 − 0.400169) − 1 = +66.7137%, not a 35.5% saving.
 
 GATE A1 ADDENDUM 2: CORRECTED — reconciliation unchanged (+33.68% checked out); measured baseline efficiency on the survey M1 is about 67% at 1K (66.9767%) and 4K (67.3437%), so #9 + #1 + #8 projects 79.6062 tok/s at 4K; 54.0% and 43.6% relabeled as custom-kernel efficiency sensitivity bands (custom-kernel efficiency PENDING_M1), not measured floors; #9 exact 4K byte saving 40.0169% (1,005,060,096 / 2,511,587,584); 35.5% reproduced only by 0.8875 x rounded 40.0% KV share and not found in workspace files; no prototype code written.
+
+
+---
+
+## Cycle 1 Addendum (`GATE A1-C1`) — Candidates #10 and #11
+
+**Author:** First-Principles Deriver (AL-1) · **Date:** 2026-12-23 (America/Detroit) · **Primary target:** DeepSeek-V2-Lite-Chat-4bit-mlx (DS)
+**Rule compliance:** no prototype code written; no script files saved. Every number was produced by inline `python3 -c` arithmetic. All caps and projections are single numbers. Earlier sections of this file are unchanged.
+**Units:** "MB" in `portfolio.md` and `composition_matrix.md` is **decimal** (10^6 B): 483,478,002 B = 483.4780 MB = 461.0806 MiB. This addendum reports exact bytes and decimal MB.
+
+### C1.0 Cycle 1 summary table
+
+Cap = B_ref / B_new − 1 (byte bound at unchanged bandwidth). "Safe stack" = #9 + #1 (kv_b Q4) + #5 (K_avg 3) + #8 lightweight (7 of 27 layers skipped, 20 active). "Fallback" = safe stack with the 2 shared experts kept at Q4 (portfolio's +155.21 MB/tok cushion).
+
+| # | Mechanism (pinned primary) | Class | Bottleneck touched | Cap vs DS decompressed baseline 2K / 4K | Cap vs safe stack 2K / 4K | Cap vs fallback stack 2K / 4K | Verdict |
+|---|---|---|---|---|---|---|---|
+| 10a | Two-stage LM head: rank-256 Q4_G64 SVD coarse head + exact Q4 top-2048 rows | BOTH | bytes/token (LM head GEMV) | 5.4513% / 4.1711% | **23.0499% / 20.8003%** | 17.0018% / 15.7457% | **SURVIVE** (incremental on safe stack; below 5% vs baseline at 4K) |
+| 10b | Two-stage LM head: EXP-010 ternary coarse head (1.7265625 bpw) + exact Q4 top-2048 rows | BOTH | bytes/token (LM head GEMV) | 3.7517% / 2.8815% | **16.1233% / 14.5497%** | 11.8926% / 11.0140% | **SURVIVE** (incremental on safe stack; below 5% vs baseline at both contexts); second choice to 10a on bytes |
+| 11 | Split-precision latent MLA KV: Q4_G64 c_KV (512) + FP16 k_pe (64) = 416 B/layer/tok | MOE-CAPABLE | bytes/token (latent KV reads) | 2.9026% / 5.7115% (marginal on #9 alone, 27 layers) | **7.4226% / 14.2475%** | 5.3704% / 10.4243% | **SURVIVE** on safe stack at both contexts, **conditional on FP16 accumulation and 16-head-shared dequant in the kernel** |
+
+### C1.1 Reference stacks: exact component breakdown
+
+Safe stack, reconstructed from `composition/composition_matrix.py` `stack_bytes` (ternary = EXP-010 1.7398 bpw, TR = 1.7398/4.5 = 0.38662222; static skip of layers 1..7; skipped layers read only kv_a at ternary for the kv_lightweight_proj write and their latent KV is not read, leaving 20 active layers):
+
+| Component | Format | 2K bytes | 4K bytes | Share of 4K safe stack |
+|---|---|---|---|---|
+| MLA q / kv_a / o, 20 active layers | ternary | 50,738,692.096 | 50,738,692.096 | 10.4945% |
+| kv_a lightweight write, 7 skipped layers | ternary | 1,795,807.642 | 1,795,807.642 | 0.3714% |
+| kv_b (W_UK, W_UV), 20 active layers | Q4 | 23,592,960 | 23,592,960 | 4.8798% |
+| Dense MLP layer 0 | ternary | 14,623,005.082 | 14,623,005.082 | 3.0245% |
+| Shared experts, 19 active MoE layers | ternary | 71,490,247.066 | 71,490,247.066 | 14.7867% |
+| Routed experts, 19 active MoE layers, K_avg 3 | ternary | 107,235,370.598 | 107,235,370.598 | 22.1800% |
+| Router, 19 active MoE layers | Q4 | 1,400,832 | 1,400,832 | 0.2897% |
+| **LM head (#10 target)** | Q4 | **117,964,800** | **117,964,800** | **24.3992%** |
+| Embedding row | Q4 | 1,152 | 1,152 | 0.0002% |
+| Norms | FP16 | 263,296 | 263,296 | 0.0545% |
+| **Latent MLA KV, 20 active layers (#11 target)** | FP16 | **47,185,920** | **94,371,840** | **19.5194%** |
+| **Total** | | **436,292,082.4832** | **483,478,002.4832** | 100% |
+
+- Sums match `composition_results.json` and `portfolio.md` exactly: 436.2921 MB/tok at 2K and 483.4780 MB/tok at 4K.
+- LM head + latent KV = 165,150,720 B = 34.1590% of the 2K safe stack and 212,336,640 B = 43.9185% of the 4K safe stack (portfolio's "43.9%").
+- **Fallback stack:** shared-expert cushion = 253,034,496 × (1 − 0.38662222) = 155,205,736.8576 B. Fallback = 436,292,082.4832 + 155,205,736.8576 = **591,497,819.3408 B (591.4978 MB) at 2K**; 483,478,002.4832 + 155,205,736.8576 = **638,683,739.3408 B (638.6837 MB) at 4K**, matching portfolio's "~638.7 MB/tok".
+- Accounting note: the +155.21 MB cushion prices all 26 MoE layers' shared experts. Only 19 MoE layers execute under #8, so a skip-consistent cushion is 19/26 × 155,205,736.8576 = 113,419,576.9344 B, giving 549,711,659.4176 B at 2K and 596,897,579.4176 B at 4K. The fallback caps below use the portfolio's 591.4978 / 638.6837 MB figures (conservative denominator); on the skip-consistent fallback every #10/#11 cap would be larger.
+- DS decompressed-KV baseline: **1,945,356,544 B at 2K / 2,511,587,584 B at 4K**. #9 alone (latent, 27 layers): 1,442,826,496 B / 1,506,527,488 B.
+
+### C1.2 Candidate #10 — Two-Stage Coarse-to-Fine LM Head
+
+- **Target:** DS LM head 102,400 × 2,048 = 209,715,200 params = 117,964,800 B at 4.5 bpw (117.9648 MB).
+- **Class:** BOTH. **Bottleneck:** bytes/token.
+- **Stage 2 (all designs):** exact Q4_G64 re-score of the top M = 2048 coarse rows (2% of vocab) = 2,048 × 2,048 × 4.5/8 = **2,359,296 B**. Top-2048 selection over 102,400 coarse logits is on-chip work of order V comparisons and is not charged as DRAM traffic.
+
+**Design bytes (exact):**
+
+| Design | Coarse bytes | Coarse bpw | + Stage 2 | Total LM-head bytes/tok | Saved vs 117,964,800 B | LM-head reduction |
+|---|---|---|---|---|---|---|
+| **10a primary: SVD r = 256, Q4_G64** | (2,048 + 102,400) × 256 × 4.5/8 = 15,040,512 | 0.57375 | 2,359,296 | **17,399,808** | **100,564,992** | 85.2500% |
+| 10a: SVD r = 128, Q4_G64 | 7,520,256 | 0.286875 | 2,359,296 | 9,879,552 | 108,085,248 | 91.6250% |
+| 10a: SVD r = 256, FP16 | 53,477,376 | 2.04 | 2,359,296 | 55,836,672 | 62,128,128 | 52.6667% |
+| 10a: SVD r = 128, FP16 | 26,738,688 | 1.02 | 2,359,296 | 29,097,984 | 88,866,816 | 75.3333% |
+| **10b primary: ternary, EXP-010 packing** | 45,260,800 | 1.7265625 | 2,359,296 | **47,620,096** | **70,344,704** | 59.6319% |
+| 10b: ternary at the 1.7398 bpw DS-average rate | 45,607,813.12 | 1.7398 | 2,359,296 | 47,967,109.12 | 69,997,690.88 | 59.3378% |
+| 10b: 1-bit, 1.125 bpw | 29,491,200 | 1.125 | 2,359,296 | 31,850,496 | 86,114,304 | 73.0000% |
+
+Ternary packing note: EXP-010 stores 5 trits/byte plus an FP16 scale per 160 weights and pads K to a multiple of 160. For K = 2,048 the padded K is 2,080, so the exact stored rate is (2,080/5 + 2,080/160 × 2) × 8 / 2,048 = **1.7265625 bpw**, giving 45,260,800 B, not the 1.7398 bpw DS-linear average (45,607,813 B). Both are shown; the exact packed layout is pinned as primary.
+
+**Caps (byte bound):**
+
+| Design | vs DS baseline 2K | vs DS baseline 4K | vs safe stack 2K | vs safe stack 4K | vs fallback 2K | vs fallback 4K |
+|---|---|---|---|---|---|---|
+| **10a primary (r = 256 Q4)** | 5.4513% | 4.1711% | **23.0499%** | **20.8003%** | 17.0018% | 15.7457% |
+| 10a r = 128 Q4 | 5.8829% | 4.4970% | 24.7736% | 22.3588% | 18.2731% | 16.9231% |
+| 10a r = 256 FP16 | 3.2990% | 2.5364% | 14.2400% | 12.8502% | 10.5035% | 9.7275% |
+| 10a r = 128 FP16 | 4.7868% | 3.6681% | 20.3687% | 18.3807% | 15.0240% | 13.9141% |
+| **10b primary (ternary)** | 3.7517% | 2.8815% | **16.1233%** | **14.5497%** | 11.8926% | 11.0140% |
+| 10b ternary 1.7398 bpw | 3.7325% | 2.8669% | 16.0438% | 14.4779% | 11.8340% | 10.9597% |
+| 10b 1-bit 1.125 bpw | 4.6317% | 3.5504% | 19.7378% | 17.8114% | 14.5587% | 13.4831% |
+
+Byte shares saved: 10a primary saves 5.1695% / 4.0040% of baseline, 100,564,992 / 436,292,082.4832 = 23.0499% at 2K and 100,564,992 / 483,478,002.4832 = 20.8003% at 4K of the safe stack, and 17.0018% / 15.7457% of the fallback. 10b primary saves 3.6160% / 2.8008% of baseline, 16.1233% / 14.5497% of the safe stack, 11.8926% / 11.0140% of the fallback.
+
+- **Cap 10a (primary): at most 23.0499% improvement at 2K / 20.8003% at 4K on the safe stack because the coarse r = 256 Q4 head plus 2,048 exact Q4 rows reads 17,399,808 B instead of 117,964,800 B, saving 100,564,992 B/tok, and the LM head is 27.0380% of the 2K and 24.3992% of the 4K safe stack.** Vs the DS decompressed baseline: at most 5.4513% at 2K / 4.1711% at 4K, because the LM head is only 6.0639% / 4.6968% of baseline traffic. Vs the fallback stack: at most 17.0018% at 2K / 15.7457% at 4K.
+- **Cap 10b (primary): at most 16.1233% improvement at 2K / 14.5497% at 4K on the safe stack because the ternary coarse head plus 2,048 exact Q4 rows reads 47,620,096 B, saving 70,344,704 B/tok.** Vs the DS decompressed baseline: at most 3.7517% at 2K / 2.8815% at 4K. Vs the fallback stack: at most 11.8926% at 2K / 11.0140% at 4K.
+- **Baseline vs stack:** on the unoptimized decompressed baseline, #10 is below the 5% kill line at 4K for every design (10a primary 4.1711%, 10b primary 2.8815%), and 10b is below 5% at 2K as well; only 10a at 2K reaches 5.4513%. On the safe stack and the fallback stack, every 10a and 10b design is at or above 5% at both contexts. The Cycle 1 gate reference is the safe stack, so both survive there.
+- Portfolio target ">= 15% incremental on the 483 MB stack": 10a primary meets it at both contexts (23.0499% / 20.8003%). 10b primary meets it at 2K (16.1233%) and misses it at 4K (14.5497%); 10b 1-bit meets it at both (19.7378% / 17.8114%).
+
+**FLOPs / AI check (#10):**
+
+| Design | FLOPs (Stage 1 + Stage 2) | Bytes | AI (FLOPs/byte) | FP16 compute time | Memory time @ 68.25 GB/s | Memory time @ 67.0% |
+|---|---|---|---|---|---|---|
+| Q4 LM head (reference) | 419,430,400 | 117,964,800 | 3.5556 | 0.08066 ms | 1.72842 ms | 2.57973 ms |
+| **10a primary r = 256 Q4** | 53,477,376 + 8,388,608 = 61,865,984 | 17,399,808 | **3.5556** | 0.01190 ms | 0.25494 ms | 0.38051 ms |
+| 10a r = 128 Q4 | 35,127,296 | 9,879,552 | 3.5556 | 0.00676 ms | 0.14476 ms | 0.21605 ms |
+| 10a r = 256 FP16 | 61,865,984 | 55,836,672 | 1.1080 | 0.01190 ms | 0.81812 ms | 1.22107 ms |
+| 10a r = 128 FP16 | 35,127,296 | 29,097,984 | 1.2072 | 0.00676 ms | 0.42634 ms | 0.63633 ms |
+| **10b primary ternary** | 419,430,400 + 8,388,608 = 427,819,008 | 47,620,096 | **8.9840** | 0.08227 ms | 0.69773 ms | 1.04139 ms |
+| 10b 1-bit | 427,819,008 | 31,850,496 | 13.4321 | 0.08227 ms | 0.46667 ms | 0.69653 ms |
+
+All #10 designs have AI far below the 76.19 FP16 and 38.10 FP32 ridges; the highest is 13.4321 FLOPs/byte (1-bit). Even at 100% spec bandwidth, compute time is at most 11.8% of memory time (10b ternary: 0.08227 / 0.69773). **No compute bottleneck; #10 is purely bytes/token.** Stage-2 scattered row reads (1,152 B per Q4 row) are assumed to reach the same bandwidth as contiguous reads; if scattered reads lose bandwidth, the 2,359,296 B Stage-2 term is the only exposed part (2,359,296 / 17,399,808 = 13.5597% of 10a primary LM-head bytes, 2,359,296 / 47,620,096 = 4.9544% of 10b primary bytes).
+
+**Quality / recall risk:** the final token is exact only if the true Q4 argmax row is inside the coarse top-2048. 10a depends on how much LM-head row energy the top-256 singular directions capture; the LM head is not low-rank in general, so shortlist recall is the main risk and must be measured as recall@2048 on real hidden states. 10b keeps every row and only lowers precision, so its failure mode is rank perturbation of near-ties; ternary is the safer shortlist, 1-bit the riskier one. Both are quality-gated at AL-4 (PENDING_M1 on the real checkpoint). A recall miss is a correctness issue, not a byte issue; it does not change the byte cap but can kill the candidate.
+
+**Verdict:** **10a SURVIVE** (primary; largest byte saving, highest recall risk). **10b SURVIVE** (lower saving, lower recall risk; 1-bit variant 17.8114% at 4K on the safe stack is a fallback if ternary recall is insufficient and 1-bit recall passes).
+
+**Qwen3-8B-4bit completeness (LM head 151,936 × 4,096 = 350,060,544 B; Qwen bytes/token 4,559,663,360 at 2K / 4,861,653,248 at 4K; M = 2048):** LM head share 7.6773% / 7.2004%. 10a r = 256 Q4 (27,187,200 B, saves 322,873,344 B): cap 7.6207% at 2K / 7.1137% at 4K. 10b ternary padded (139,030,016 B, saves 211,030,528 B): 4.8528% / 4.5377%, below 5%. 10b 1-bit (92,233,728 B, saves 257,826,816 B): 5.9934% / 5.6003%.
+
+### C1.3 Candidate #11 — Split-Precision Quantized Absorbed Latent MLA KV
+
+- **Target:** absorbed latent KV, 576 elements = 512 c_KV + 64 k_pe, FP16 = 1,152 B/layer/tok. Safe stack: 20 active layers, 47,185,920 B at 2K / 94,371,840 B at 4K. #9 alone: 27 layers, 63,700,992 B / 127,401,984 B.
+- **Class:** MOE-CAPABLE (DS MLA only). **Bottleneck:** bytes/token. FP16 strictly preserved on the 64-dim RoPE key (128 B/layer/tok), because RoPE rotates k_pe and position-dependent quantization error would be harder to bound.
+
+| Layout | c_KV bytes | + FP16 k_pe | Total B/layer/tok | Reduction vs 1,152 B | Ratio |
+|---|---|---|---|---|---|
+| FP16 latent (#9 today) | 1,024 | 128 | 1,152 | 0% | 1.0000× |
+| **11 primary: Q4_G64 (4.5 bpw)** | 512 × 4.5/8 = 288 | 128 | **416** | **63.8889%** | 2.7692× |
+| 11 alternative: MXFP4_G32 (4.25 bpw) | 272 | 128 | **400** | **65.2778%** | 2.8800× |
+| 11 sensitivity: Q8_G64 (8.5 bpw) | 544 | 128 | **672** | **41.6667%** | 1.7143× |
+
+**Bytes saved and caps:**
+
+| Layout | Saved, 20 layers 2K / 4K | Saved, 27 layers 2K / 4K | Marginal cap on #9 alone (27 L) vs #9, 2K / 4K | #9 + #11 cap vs DS baseline, 2K / 4K | Cap vs safe stack 2K / 4K | Cap vs fallback 2K / 4K |
+|---|---|---|---|---|---|---|
+| **Q4_G64 (primary)** | 30,146,560 / 60,293,120 | 40,697,856 / 81,395,712 | 2.9026% / 5.7115% | 38.7431% / 76.2355% | **7.4226% / 14.2475%** | 5.3704% / 10.4243% |
+| MXFP4_G32 | 30,801,920 / 61,603,840 | 41,582,592 / 83,165,184 | 2.9675% / 5.8429% | 38.8307% / 76.4546% | 7.5962% / 14.6024% | 5.4935% / 10.6751% |
+| Q8_G64 | 19,660,800 / 39,321,600 | 26,542,080 / 53,084,160 | 1.8741% / 3.6523% | 37.3563% / 72.8026% | 4.7190% / 8.8531% | 3.4382% / 6.5606% |
+
+- **Cap #11 (primary Q4_G64) on the safe stack: at most 7.4226% improvement at 2K / 14.2475% at 4K because split precision cuts the latent KV from 1,152 to 416 B/layer/tok (63.8889%), saving 30,146,560 B at 2K and 60,293,120 B at 4K, and the FP16 latent KV is 10.8152% of the 2K and 19.5194% of the 4K safe stack.**
+- Vs the fallback stack: at most 5.3704% at 2K / 10.4243% at 4K.
+- Vs #9 alone (marginal, 27 layers): at most 2.9026% at 2K / 5.7115% at 4K, because without #1/#5/#8 the latent KV is only 4.4150% / 8.4567% of baseline traffic. Combined #9 + #11 vs the DS decompressed baseline: 38.7431% at 2K / 76.2355% at 4K, versus 34.8296% / 66.7137% for #9 alone.
+- 8K (portfolio asks 8K for #11): safe stack at 8K = 483,478,002.4832 + 94,371,840 = 577,849,842.4832 B; Q4_G64 saves 120,586,240 B, cap **26.3713%**; MXFP4_G32 27.0999%; Q8_G64 15.7536%.
+- Q8_G64 is below 5% on the safe stack at 2K (4.7190%) and on the fallback at 2K (3.4382%); it is a quality fallback only, not a speed lever at 2K.
+- Portfolio target ">= 10% incremental on the 483 MB stack": primary Q4_G64 meets it at 4K (14.2475%) and misses it at 2K (7.4226%); both are above the 5% kill line.
+
+**Roofline / register-dequant check inside the absorbed MLA kernel**
+
+KV-loop FLOPs per layer per cached token = 2 × 16 × (576 + 512) = **34,816** (unchanged by KV quantization). Absorption FLOPs (q @ W_UK^T, out @ W_UV) are excluded, as in the A9.2 KV-loop AI.
+
+| Latent KV layout | B/layer/tok | KV-loop AI | AI + shared dequant (1,536 ops) | AI + per-head dequant (24,576 ops) |
+|---|---|---|---|---|
+| FP16 (#9) | 1,152 | 30.2222 | n/a | n/a |
+| Q8_G64 | 672 | 51.8095 | 54.0952 | 88.3810 |
+| **Q4_G64** | 416 | **83.6923** | 87.3846 | 142.7692 |
+| MXFP4_G32 | 400 | **87.0400** | 90.8800 | 148.4800 |
+
+Register-dequant model (pinned): 3 ALU ops per c_KV element (unpack nibble, multiply by scale, add bias). Dequantized once and reused by all 16 heads: 512 × 3 = **1,536 ops/layer/tok**. Dequantized separately per head: 16 × 1,536 = **24,576 ops/layer/tok**. (At 2 or 4 ops/element the shared cost is 1,024 or 2,048.)
+
+At spec bandwidth, Q4_G64 (83.6923) and MXFP4_G32 (87.0400) sit **above** the 76.19 FP16 ridge and far above the 38.10 FP32 ridge, so at 100% bandwidth the quantized KV loop is FP16-compute-bound. The ridge moves with achieved bandwidth because peak FLOPs stay fixed: effective FP16 ridge = 113.7171 at 67.0%, 141.0935 at 54.0%, 174.7488 at 43.6%; effective FP32 ridge = 56.8586, 70.5467, 87.3744.
+
+**KV-loop time, safe stack (20 active layers), ms per token.** Roofline time = max(T_mem, T_compute).
+
+| Layout | N | T_mem @ 100% | T_mem @ 67.0% | T_mem @ 54.0% | T_mem @ 43.6% | T_compute FP16 | T_compute FP32 |
+|---|---|---|---|---|---|---|---|
+| FP16 latent | 2K | 0.6914 | 1.0319 | 1.2803 | 1.5857 | 0.2742 | 0.5485 |
+| FP16 latent | 4K | 1.3827 | 2.0638 | 2.5606 | 3.1714 | 0.5485 | 1.0970 |
+| Q8_G64 | 2K | 0.4033 | 0.6019 | 0.7468 | 0.9250 | 0.2742 | 0.5485 |
+| Q8_G64 | 4K | 0.8066 | 1.2039 | 1.4937 | 1.8500 | 0.5485 | 1.0970 |
+| **Q4_G64** | 2K | 0.2497 | 0.3726 | 0.4623 | 0.5726 | 0.2742 | 0.5485 |
+| **Q4_G64** | 4K | 0.4993 | 0.7453 | 0.9247 | 1.1452 | 0.5485 | 1.0970 |
+| MXFP4_G32 | 2K | 0.2401 | 0.3583 | 0.4446 | 0.5506 | 0.2742 | 0.5485 |
+| MXFP4_G32 | 4K | 0.4801 | 0.7166 | 0.8891 | 1.1012 | 0.5485 | 1.0970 |
+
+Check of the brief's figures at 4K, 20 layers: 34,816 × 20 × 4,096 = 2.852127 GFLOP; / 5.2 TFLOP/s = 0.5485 ms FP16; / 2.6 TFLOP/s = 1.0970 ms FP32. 416 × 20 × 4,096 = 34,078,720 B = 0.4993 ms at 68.25 GB/s, 0.7453 / 0.9247 / 1.1452 ms at 67.0% / 54.0% / 43.6%. All confirmed.
+
+Reading:
+- **FP16 accumulation, shared dequant:** Q4_G64 is compute-bound only at 100% spec bandwidth (0.5485 > 0.4993 ms at 4K, by 9.8438%). At 67.0%, 54.0% and 43.6% memory time exceeds FP16 compute time, so the kernel is **memory-bound again** and the byte-bound cap is realizable. At 43.6% the margin is thin (1.1452 vs 0.5485 ms).
+- **FP32 accumulation:** T_compute FP32 = 1.0970 ms at 4K exceeds Q4_G64 memory time at 100% (0.4993), 67.0% (0.7453) and 54.0% (0.9247), and is just below it at 43.6% (1.1452). With FP32 accumulation the quantized KV loop is compute-bound at measured baseline efficiency, and the realizable gain falls well short of the byte cap. **AL-3 must accumulate the absorbed scores and weighted sum in FP16 (or FP16 with FP32 partials only where needed) — FP32 accumulation is the trap.**
+- **Per-head dequant** adds 24,576 ops, 70.5882% on top of 34,816 FLOPs, and pushes even FP16 into compute at 67.0%. Dequant must be done once per cached position and shared across the 16 heads.
+
+**Realizable whole-token gain of #11 on the safe stack** (rest of token at the tier bandwidth; KV loop at max(T_mem, T_compute)):
+
+| Layout / kernel | 2K @ 100% | 2K @ 67.0% | 2K @ 54.0% | 2K @ 43.6% | 4K @ 100% | 4K @ 67.0% | 4K @ 54.0% | 4K @ 43.6% |
+|---|---|---|---|---|---|---|---|---|
+| Q4_G64 byte bound | 7.4226% | 7.4226% | 7.4226% | 7.4226% | 14.2475% | 14.2475% | 14.2475% | 14.2475% |
+| Q4_G64, FP16 accum, shared dequant | 6.7645% | 7.4226% | 7.4226% | 7.4226% | 12.9115% | 14.2475% | 14.2475% | 14.2475% |
+| Q4_G64, FP16 accum, per-head dequant | 3.6236% | 6.2834% | 7.3691% | 7.4226% | 6.7364% | 11.9444% | 14.1383% | 14.2475% |
+| Q4_G64, FP32 accum, shared dequant | 1.8917% | 5.0563% | 6.3576% | 7.4221% | 3.4670% | 9.5128% | 12.0930% | 14.2464% |
+| Q4_G64, FP32 accum, per-head dequant | −3.6807% | 1.0190% | 2.9988% | 4.6394% | −6.4519% | 1.8543% | 5.5460% | 8.6979% |
+| MXFP4_G32 byte bound | 7.5962% | 7.5962% | 7.5962% | 7.5962% | 14.6024% | 14.6024% | 14.6024% | 14.6024% |
+| MXFP4_G32, FP16 accum, shared dequant | 6.7645% | 7.5962% | 7.5962% | 7.5962% | 12.9115% | 14.6024% | 14.6024% | 14.6024% |
+
+At measured baseline efficiency (67.0%) with FP16 accumulation and shared dequant, the realizable #11 gain equals the byte bound (7.4226% at 2K / 14.2475% at 4K). With FP32 accumulation and shared dequant it drops to 5.0563% / 9.5128%; with FP32 and per-head dequant to 1.0190% / 1.8543%, which would be KILL.
+
+**Verdict #11: SURVIVE** on the safe stack at both contexts (7.4226% / 14.2475%), conditional on FP16 accumulation and 16-head-shared register dequant. Quality risk: Q4 on c_KV perturbs attention scores and values; Q8_G64 is the precision fallback but is below 5% at 2K on the safe stack.
+
+### C1.4 Combined #10 + #11 composition
+
+**Disjointness:** #10 changes only LM-head bytes; #11 changes only latent-KV bytes. The two sets do not overlap, so savings add exactly: safe stack + 10a + 11 Q4 saves 100,564,992 + 60,293,120 = 160,858,112 B at 4K and 100,564,992 + 30,146,560 = 130,711,552 B at 2K. Neither touches the shared experts, so both compose with the fallback stack unchanged.
+
+Efficiency tiers: 100% = 68.25 GB/s physical spec ceiling; 67.0% = 45.7275 GB/s measured baseline efficiency; 54.0% = 36.8550 GB/s and 43.6% = 29.7570 GB/s custom-kernel efficiency sensitivity bands (PENDING_M1, not measured floors). tok/s = tier bandwidth / bytes per token. #11 rows assume FP16 accumulation with shared dequant, so the byte bound is realizable at 67.0%, 54.0% and 43.6%.
+
+**2K:**
+
+| Configuration | Bytes/token | MB | 100% spec | 67.0% measured baseline | 54.0% sensitivity (PENDING_M1) | 43.6% sensitivity (PENDING_M1) | Gain vs its stack | Gain vs DS baseline |
+|---|---|---|---|---|---|---|---|---|
+| Safe stack | 436,292,082 | 436.2921 | 156.4319 | 104.8094 | 84.4732 | 68.2043 | 0% | 345.8840% |
+| Safe + 10a | 335,727,090 | 335.7271 | 203.2901 | 136.2044 | 109.7767 | 88.6345 | 29.9544% | 479.4458% |
+| Safe + 10b | 365,947,378 | 365.9474 | 186.5022 | 124.9565 | 100.7112 | 81.3150 | 19.2226% | 431.5946% |
+| Safe + 10b (1-bit) | 350,177,778 | 350.1778 | 194.9010 | 130.5837 | 105.2465 | 84.9768 | 24.5916% | 455.5340% |
+| Safe + 11 Q4_G64 | 406,145,522 | 406.1455 | 168.0432 | 112.5890 | 90.7433 | 73.2668 | 7.4226% | 378.9802% |
+| Safe + 11 MXFP4_G32 | 405,490,162 | 405.4902 | 168.3148 | 112.7709 | 90.8900 | 73.3853 | 7.5962% | 379.7543% |
+| Safe + 11 Q8_G64 | 416,631,282 | 416.6313 | 163.8139 | 109.7553 | 88.4595 | 71.4229 | 4.7190% | 366.9252% |
+| Safe + 10a + 11 Q4_G64 | 305,580,530 | 305.5805 | 223.3454 | 149.6414 | 120.6065 | 97.3786 | 42.7748% | 536.6101% |
+| Safe + 10b + 11 Q4_G64 | 335,800,818 | 335.8008 | 203.2455 | 136.1745 | 109.7526 | 88.6150 | 29.9259% | 479.3186% |
+| Safe + 10a + 11 MXFP4_G32 | 304,925,170 | 304.9252 | 223.8254 | 149.9630 | 120.8657 | 97.5879 | 43.0817% | 537.9783% |
+| Fallback stack | 591,497,819 | 591.4978 | 115.3850 | 77.3080 | 62.3079 | 50.3079 | 0% | 228.8865% |
+| Fallback + 10a | 490,932,827 | 490.9328 | 139.0211 | 93.1441 | 75.0714 | 60.6132 | 20.4845% | 296.2572% |
+| Fallback + 10b | 521,153,115 | 521.1531 | 130.9596 | 87.7429 | 70.7182 | 57.0984 | 13.4979% | 273.2793% |
+| Fallback + 11 Q4_G64 | 561,351,259 | 561.3513 | 121.5816 | 81.4597 | 65.6541 | 53.0096 | 5.3704% | 246.5489% |
+| Fallback + 10a + 11 Q4_G64 | 460,786,267 | 460.7863 | 148.1164 | 99.2380 | 79.9829 | 64.5787 | 28.3671% | 322.1820% |
+| Fallback + 10b + 11 Q4_G64 | 491,006,555 | 491.0066 | 139.0002 | 93.1301 | 75.0601 | 60.6041 | 20.4664% | 296.1977% |
+
+**4K:**
+
+| Configuration | Bytes/token | MB | 100% spec | 67.0% measured baseline | 54.0% sensitivity (PENDING_M1) | 43.6% sensitivity (PENDING_M1) | Gain vs its stack | Gain vs DS baseline |
+|---|---|---|---|---|---|---|---|---|
+| Safe stack | 483,478,002 | 483.4780 | 141.1646 | 94.5803 | 76.2289 | 61.5478 | 0% | 419.4833% |
+| Safe + 10a | 382,913,010 | 382.9130 | 178.2389 | 119.4201 | 96.2490 | 77.7122 | 26.2631% | 555.9160% |
+| Safe + 10b | 413,133,298 | 413.1333 | 165.2009 | 110.6846 | 89.2085 | 72.0276 | 17.0271% | 507.9364% |
+| Safe + 10b (1-bit) | 397,363,698 | 397.3637 | 171.7570 | 115.0772 | 92.7488 | 74.8861 | 21.6714% | 532.0627% |
+| Safe + 11 Q4_G64 | 423,184,882 | 423.1849 | 161.2770 | 108.0556 | 87.0896 | 70.3168 | 14.2475% | 493.4965% |
+| Safe + 11 MXFP4_G32 | 421,874,162 | 421.8742 | 161.7781 | 108.3913 | 87.3602 | 70.5353 | 14.6024% | 495.3405% |
+| Safe + 11 Q8_G64 | 444,156,402 | 444.1564 | 153.6621 | 102.9536 | 82.9775 | 66.9967 | 8.8531% | 465.4737% |
+| Safe + 10a + 11 Q4_G64 | 322,619,890 | 322.6199 | 211.5493 | 141.7380 | 114.2366 | 92.2355 | 49.8599% | 678.4974% |
+| Safe + 10b + 11 Q4_G64 | 352,840,178 | 352.8402 | 193.4304 | 129.5983 | 104.4524 | 84.3356 | 37.0246% | 611.8202% |
+| Safe + 10a + 11 MXFP4_G32 | 321,309,170 | 321.3092 | 212.4122 | 142.3162 | 114.7026 | 92.6117 | 50.4713% | 681.6732% |
+| Fallback stack | 638,683,739 | 638.6837 | 106.8604 | 71.5965 | 57.7046 | 46.5911 | 0% | 293.2443% |
+| Fallback + 10a | 538,118,747 | 538.1187 | 126.8307 | 84.9766 | 68.4886 | 55.2982 | 18.6883% | 366.7348% |
+| Fallback + 10b | 568,339,035 | 568.3390 | 120.0868 | 80.4581 | 64.8469 | 52.3578 | 12.3772% | 341.9171% |
+| Fallback + 11 Q4_G64 | 578,390,619 | 578.3906 | 117.9998 | 79.0599 | 63.7199 | 51.4479 | 10.4243% | 334.2373% |
+| Fallback + 10a + 11 Q4_G64 | 477,825,627 | 477.8256 | 142.8345 | 95.6991 | 77.1306 | 62.2759 | 33.6646% | 425.6285% |
+| Fallback + 10b + 11 Q4_G64 | 508,045,915 | 508.0459 | 134.3383 | 90.0066 | 72.5427 | 58.5715 | 25.7138% | 394.3623% |
+
+Composition notes:
+- Safe stack + 10a + 11 at measured baseline efficiency: **149.6414 tok/s at 2K / 141.7380 tok/s at 4K**; in the 43.6% sensitivity band 97.3786 / 92.2355 tok/s. Combined gain on the safe stack: 42.7748% at 2K / 49.8599% at 4K.
+- **Quality-cushion payback:** 10a + 11 Q4 saves 160,858,112 B at 4K, more than the 155,205,736.8576 B cushion, so fallback + 10a + 11 = 477,825,627 B at 4K, **below** the 483,478,002 B safe stack (95.6991 vs 94.5803 tok/s at 67.0%; 62.2759 vs 61.5478 at 43.6%). At 2K the saving is 130,711,552 B, less than the cushion, so fallback + 10a + 11 = 460,786,267 B stays above the 436,292,082 B safe stack. The cushion is fully paid back at 4K, the portfolio's operating context, but not at 2K.
+- Fallback alone in the 43.6% band is 46.5911 tok/s at 4K (portfolio's 46.6); fallback + 10a + 11 lifts it to 62.2759 tok/s.
+- All projections are byte bounds. They assume each new kernel reaches the tier bandwidth; #10 recall and #11 KV-quantization quality are separate AL-4 gates (PENDING_M1).
+
+### C1.5 Pinned assumptions (single values)
+| Item | Value |
+|---|---|
+| 10 Stage 2 | M = 2,048 exact Q4_G64 rows = 2,359,296 B |
+| 10a primary | SVD r = 256, both factors Q4_G64 |
+| 10b primary | EXP-010 ternary, K padded to 2,080, 1.7265625 bpw |
+| 11 primary | Q4_G64 c_KV (288 B) + FP16 k_pe (128 B) = 416 B/layer/tok |
+| 11 dequant | 3 ALU ops per c_KV element, shared across 16 heads (1,536 ops) |
+| Active layers | 20 in safe/fallback stacks (#8 skips 7 of 27); 27 for #9 alone |
+| Fallback cushion | 155,205,736.8576 B (portfolio, all 26 MoE layers) |
+
+GATE A1-C1: BOUNDS DERIVED — Cycle 1 addendum appended with single-number 2K/4K caps; 10a (r=256 Q4 SVD + exact Q4 top-2048) SURVIVE on safe stack 23.0499% at 2K / 20.8003% at 4K (vs DS baseline 5.4513% / 4.1711%); 10b (EXP-010 ternary coarse + exact Q4 top-2048) SURVIVE on safe stack 16.1233% / 14.5497% (vs DS baseline 3.7517% / 2.8815%); 11 (Q4_G64 c_KV + FP16 k_pe, 416 B/layer/tok) SURVIVE on safe stack 7.4226% / 14.2475%, conditional on FP16 accumulation and 16-head-shared dequant (KV-loop AI 83.6923 FLOPs/byte; FP32 accumulation cuts realizable 4K gain at 67.0% to 9.5128%); safe + 10a + 11 projects 141.7380 tok/s at 4K at 67.0% measured baseline efficiency and 92.2355 tok/s in the 43.6% sensitivity band; fallback + 10a + 11 pays back the Q4 shared-expert cushion at 4K (477.8256 MB vs 483.4780 MB); no prototype code written; awaiting Algorithm Chief (AL-0) ruling.

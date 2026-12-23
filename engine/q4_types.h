@@ -250,6 +250,60 @@ struct MlaParams {
     A7_UINT32 _pad2;
 };
 
+
+// -----------------------------------------------------------------------------
+// Candidate #11: Q8G64Block (68 bytes, 4-byte aligned) & MLALatentQuantParams
+//   Asymmetric affine per-64-element Q8 for 512-dim c_KV quality fallback.
+//   v[i] = float(qs[i]) * float(scale) + float(bias), qs[i] in [0..255].
+//   8 blocks x 68 B = 544 B + 128 B strict-FP16 k_pe = 672 B/layer/tok.
+// -----------------------------------------------------------------------------
+#define A7_Q8G64_GROUP_SIZE 64u
+
+struct Q8G64Block {
+    A7_F16   scale;
+    A7_F16   bias;
+    A7_UINT8 qs[64];
+};
+
+struct MLALatentQuantParams {
+    A7_UINT32 seq_len;     // current valid cache length T
+    A7_UINT32 num_splits;  // split-K partitions across T (1..A7_ATTN_MAX_SPLITS)
+    float     scale;       // attention softmax scale (1/sqrt(d_nope+d_rope) or YaRN)
+    A7_UINT32 write_slot;  // absolute target cache slot index for kv_append
+};
+
+// -----------------------------------------------------------------------------
+// Candidate #10: Two-Stage LM Head (10a SVD Q4 + 10b EXP-010 Ternary) Params
+//   All parameter structs are 16 bytes, 4-byte aligned, zero implicit padding.
+// -----------------------------------------------------------------------------
+struct LmHeadQ4Params {
+    A7_UINT32 rows;
+    A7_UINT32 cols;
+    A7_UINT32 blocks_per_row;
+    A7_UINT32 pad0;
+};
+
+struct LmHeadTernaryParams {
+    A7_UINT32 rows;
+    A7_UINT32 cols;
+    A7_UINT32 k_pad;
+    A7_UINT32 groups_per_row;
+};
+
+struct LmHeadStage2Params {
+    A7_UINT32 shortlist_m;
+    A7_UINT32 cols;
+    A7_UINT32 blocks_per_row;
+    A7_UINT32 pad0;
+};
+
+struct LmHeadTopKTileParams {
+    A7_UINT32 vocab_size;
+    A7_UINT32 tile_k;
+    A7_UINT32 num_tiles;
+    A7_UINT32 pad0;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(Q4G64Block) == 36, "Q4G64Block must be exactly 36 bytes");
 static_assert(alignof(Q4G64Block) <= 4, "Q4G64Block alignment must be <= 4");
@@ -276,6 +330,13 @@ static_assert(sizeof(MoeReduceParams) == 16, "MoeReduceParams must be 16 bytes")
 static_assert(sizeof(RopeKvParams) == 32, "RopeKvParams must be 32 bytes");
 static_assert(sizeof(DecodeAttnParams) == 32, "DecodeAttnParams must be 32 bytes");
 static_assert(sizeof(MlaParams) == 48, "MlaParams must be 48 bytes");
+static_assert(sizeof(Q8G64Block) == 68, "Q8G64Block must be exactly 68 bytes");
+static_assert(alignof(Q8G64Block) <= 4, "Q8G64Block alignment must be <= 4");
+static_assert(sizeof(MLALatentQuantParams) == 16, "MLALatentQuantParams must be 16 bytes");
+static_assert(sizeof(LmHeadQ4Params) == 16, "LmHeadQ4Params must be 16 bytes");
+static_assert(sizeof(LmHeadTernaryParams) == 16, "LmHeadTernaryParams must be 16 bytes");
+static_assert(sizeof(LmHeadStage2Params) == 16, "LmHeadStage2Params must be 16 bytes");
+static_assert(sizeof(LmHeadTopKTileParams) == 16, "LmHeadTopKTileParams must be 16 bytes");
 #endif
 
 #endif // APPLE7_Q4_TYPES_H

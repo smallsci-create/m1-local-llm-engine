@@ -23,6 +23,22 @@
 #   tq1-0-floor    (workflow_dispatch, input run_tq1_0; ~2.21 GB, fits 7 GB)
 #   moe-16b        (workflow_dispatch, input run_16b_moe AND larger_runner guard;
 #                   ~9 GB does NOT fit the 7 GB macos-14 runner)
+#
+# Cycle 1 additions (GATE A5-C1 (CPU) | PASS):
+#   engine-ci: also compiles the standalone Cycle 1 shaders (#10
+#     custom-algo-lab/arithmetic/two_stage_lm_head/two_stage_lm_head_apple7.metal and
+#     #11 custom-algo-lab/structure/cand11_quantized_latent_mla_kv/mla_quant_latent_apple7.metal)
+#     when they are not yet present in engine/; runs the M1 CI A/B hooks that
+#     engine_host now exposes (MKE-5 Cycle 1 wiring):
+#       ./engine_host --ab-ternary-vs-q4   #1  ternary_g160 vs q4_g64 vs mxfp4_g32
+#       ./engine_host --ab-mla-kv          #11 c11_q4_g64 vs c11_mxfp4_g32 vs c11_q8_g64 vs #9 c9_fp16_ref (4K)
+#       ./engine_host --ab-lm-head-gate    #10a c10a_svd_q4 (svd_gate_min=0.85) vs #10b c10b_ternary_exp010
+#       ./engine_host --m1-ci-ab           all three
+#     Structured lines: M1_CI_AB|hook=...|variant=...|bytes=...|us=...|... ; a hook passes
+#     only if it exits 0 and prints its expected M1_CI_AB variants (NOT_WIRED if a flag is absent).
+#   qwen3-8b-4bit / moe-16b: 10a real lm_head.weight (or tied embed_tokens.weight)
+#     top-256 SVD energy >= 85% gate via tools/lm_head_svd_gate.py (non-blocking;
+#     PASS / FALLBACK_TO_10B / SKIP_*).
 # =============================================================================
 
 name: M1 CI (macos-latest)
@@ -181,6 +197,45 @@ jobs:
           echo "shader_rc=$rc" >> "$GITHUB_OUTPUT"
           exit $rc
 
+      # (b) Cycle 1 standalone shaders (#10, #11) not yet copied into engine/ ------
+      - name: "(b) Compile Cycle 1 standalone #10/#11 shaders if not yet in engine/"
+        id: c1shaders
+        run: |
+          set -uo pipefail
+          mkdir -p ci_build/air_c1 ci_logs
+          log=ci_logs/07b_cycle1_standalone_shaders.txt
+          : > "$log"
+          rc=0
+          checked=0
+          # name | standalone path
+          for pair in             "two_stage_lm_head_apple7.metal|custom-algo-lab/arithmetic/two_stage_lm_head/two_stage_lm_head_apple7.metal"             "mla_quant_latent_apple7.metal|custom-algo-lab/structure/cand11_quantized_latent_mla_kv/mla_quant_latent_apple7.metal"; do
+            name="${pair%%|*}"; src="${pair#*|}"; base="${name%.metal}"
+            if [ -f "engine/$name" ]; then
+              echo "$name: present in engine/ (covered by the engine/*.metal step above)" | tee -a "$log"
+            elif [ -f "$src" ]; then
+              checked=$((checked+1))
+              echo "== xcrun metal (standalone Cycle 1): $src" | tee -a "$log"
+              # -I engine: both shaders #include "q4_types.h" from engine/.
+              if xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -I engine -c "$src" -o "ci_build/air_c1/${base}.air" 2> "ci_build/metal_c1_${base}.err"; then
+                cat "ci_build/metal_c1_${base}.err" | tee -a "$log"
+                if grep -qi 'warning' "ci_build/metal_c1_${base}.err"; then rc=1; echo "   WARNING treated as error: $src" | tee -a "$log"; fi
+                if xcrun -sdk macosx metallib "ci_build/air_c1/${base}.air" -o "ci_build/air_c1/${base}.metallib" 2>> "ci_build/metal_c1_${base}.err"; then
+                  echo "   compiled OK (standalone): $src" | tee -a "$log"
+                else
+                  rc=1; echo "   metallib link FAILED (standalone): $src" | tee -a "$log"
+                fi
+              else
+                cat "ci_build/metal_c1_${base}.err" | tee -a "$log"
+                rc=1; echo "   COMPILE FAILED (standalone): $src" | tee -a "$log"
+              fi
+            else
+              echo "$name: not found in engine/ or at $src (nothing to check)" | tee -a "$log"
+            fi
+          done
+          echo "cycle1_standalone_checked=$checked" >> "$GITHUB_OUTPUT"
+          echo "cycle1_standalone_rc=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+
       # (b) Objective-C++ Metal host ----------------------------------------------
       - name: "(b) Build engine_host.mm (Objective-C++ Metal host)"
         run: |
@@ -210,6 +265,81 @@ jobs:
           if ! grep -q 'ALL PASSED' ci_logs/09_engine_host.txt; then rc=1; fi
           if [ "$fail" -ne 0 ] || [ "$nan" -ne 0 ]; then rc=1; fi
           exit $rc
+
+      # (b) Cycle 1 M1 CI A/B hooks -- exact engine_host flags (MKE-5) -------------
+      - name: "(b) M1 CI A/B hooks: --ab-ternary-vs-q4 / --ab-mla-kv / --ab-lm-head-gate / --m1-ci-ab [CI_MEASURED_M1]"
+        id: ab
+        run: |
+          set -uo pipefail
+          mkdir -p ci_logs
+          log=ci_logs/09b_ab_checks.txt
+          : > "$log"
+          host=ci_build/engine_host
+          echo "provenance: GPU timings (us/gbs) in M1_CI_AB lines are CI_MEASURED_M1 (virtualized runner), NOT bare-metal MEASURED_M1" | tee -a "$log"
+          st1="NOT_RUN"; st2="NOT_RUN"; st3="NOT_RUN"; st_all="NOT_RUN"
+          if [ ! -x "$host" ]; then
+            echo "AB_CHECK|name=all|status=NOT_RUN|reason=engine_host binary missing (build step failed)" | tee -a "$log"
+            {
+              echo "ab_ternary_status=NOT_RUN"; echo "ab_kv11_status=NOT_RUN"
+              echo "ab_lmhead_status=NOT_RUN"; echo "ab_m1ciab_status=NOT_RUN"
+            } >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          rc_all=0
+          # run_ab <name> <flag> <expected "hook:variant" ...>
+          run_ab() {
+            local name="$1" flag="$2"; shift 2
+            local out="../ci_logs/09b_${name}.txt"
+            if ! grep -qF -- "\"$flag\"" engine_host.mm; then
+              echo "AB_CHECK|name=$name|flag=$flag|status=NOT_WIRED|reason=engine_host.mm does not accept $flag" | tee -a "../$log"
+              echo "NOT_WIRED"; return 0
+            fi
+            echo "== A/B $name: engine_host $flag" | tee -a "../$log"
+            "../$host" "$flag" > "$out" 2>&1
+            local rc=$?
+            sed 's/^/    /' "$out" | tee -a "../$log"
+            local missing="" hv
+            for hv in "$@"; do
+              grep -qF -- "M1_CI_AB|hook=${hv%%:*}|variant=${hv#*:}|" "$out" || missing="$missing ${hv}"
+            done
+            local n; n=$(grep -c '^M1_CI_AB|' "$out" || true)
+            local bad; bad=$(grep -ciE '\[FAIL\]|(^|[^a-z])(nan|inf)([^a-z]|$)' "$out" || true)
+            local status
+            if [ "$rc" -eq 0 ] && [ -z "$missing" ] && [ "$bad" -eq 0 ]; then
+              status="RAN_PASS"
+            else
+              status="RAN_FAIL"; rc_all=1
+            fi
+            echo "AB_CHECK|name=$name|flag=$flag|status=$status|rc=$rc|m1_ci_ab_lines=$n|missing_variants=${missing:-none}|fail_or_nan_lines=$bad" | tee -a "../$log"
+            echo "$status"
+          }
+          # engine_host reads ./*.metal relative to the working directory.
+          cd engine
+          st1="$(run_ab ternary_vs_q4 --ab-ternary-vs-q4 \
+                  ternary_vs_q4:q4_g64 ternary_vs_q4:mxfp4_g32 ternary_vs_q4:ternary_g160 | tail -n1)"
+          st2="$(run_ab mla_kv_4k --ab-mla-kv \
+                  mla_kv_4k:c11_q4_g64 mla_kv_4k:c11_mxfp4_g32 mla_kv_4k:c11_q8_g64 mla_kv_4k:c9_fp16_ref | tail -n1)"
+          st3="$(run_ab lm_head_gate --ab-lm-head-gate \
+                  lm_head_gate:c10a_svd_q4 lm_head_gate:c10b_ternary_exp010 | tail -n1)"
+          st_all="$(run_ab m1_ci_ab_all --m1-ci-ab \
+                  ternary_vs_q4:q4_g64 ternary_vs_q4:mxfp4_g32 ternary_vs_q4:ternary_g160 \
+                  mla_kv_4k:c11_q4_g64 mla_kv_4k:c11_mxfp4_g32 mla_kv_4k:c11_q8_g64 mla_kv_4k:c9_fp16_ref \
+                  lm_head_gate:c10a_svd_q4 lm_head_gate:c10b_ternary_exp010 | tail -n1)"
+          # run_ab executes in a command-substitution subshell, so propagate failures here.
+          for st in "$st1" "$st2" "$st3" "$st_all"; do
+            case "$st" in RAN_FAIL|NOT_WIRED|"") rc_all=1 ;; esac
+          done
+          cd ..
+          grep -h '^M1_CI_AB|' ci_logs/09b_ternary_vs_q4.txt ci_logs/09b_mla_kv_4k.txt ci_logs/09b_lm_head_gate.txt \
+            ci_logs/09b_m1_ci_ab_all.txt > ci_logs/09b_M1_CI_AB_lines.txt 2>/dev/null || true
+          echo "collected M1_CI_AB lines: $(wc -l < ci_logs/09b_M1_CI_AB_lines.txt | tr -d ' ')" | tee -a "$log"
+          {
+            echo "ab_ternary_status=$st1"; echo "ab_kv11_status=$st2"
+            echo "ab_lmhead_status=$st3"; echo "ab_m1ciab_status=$st_all"
+          } >> "$GITHUB_OUTPUT"
+          echo "---- A/B hook log ($log) ----"
+          cat "$log"
+          exit $rc_all
 
       # (c) bandwidth probe --------------------------------------------------------
       - name: "(c) Build and run m1_instrumentation/m1_bandwidth_probe.mm [CI_MEASURED_M1]"
@@ -251,6 +381,13 @@ jobs:
           HOST_FAIL: ${{ steps.host.outputs.engine_host_fail }}
           HOST_NAN: ${{ steps.host.outputs.engine_host_nan_lines }}
           PROBE_OUTCOME: ${{ steps.probe.outcome }}
+          C1_OUTCOME: ${{ steps.c1shaders.outcome }}
+          C1_CHECKED: ${{ steps.c1shaders.outputs.cycle1_standalone_checked }}
+          AB_OUTCOME: ${{ steps.ab.outcome }}
+          AB_TERNARY: ${{ steps.ab.outputs.ab_ternary_status }}
+          AB_KV11: ${{ steps.ab.outputs.ab_kv11_status }}
+          AB_LMHEAD: ${{ steps.ab.outputs.ab_lmhead_status }}
+          AB_M1CIAB: ${{ steps.ab.outputs.ab_m1ciab_status }}
         run: |
           set -uo pipefail
           export CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
@@ -259,6 +396,12 @@ jobs:
           def st(v):
               return {"success": "PASS", "failure": "FAIL", "skipped": "SKIPPED", "cancelled": "CANCELLED"}.get(v or "", v or "UNKNOWN")
           e = os.environ.get
+          m1_ci_ab_lines = []
+          try:
+              with open("ci_logs/09b_M1_CI_AB_lines.txt") as fh:
+                  m1_ci_ab_lines = [ln.strip() for ln in fh if ln.startswith("M1_CI_AB|")]
+          except OSError:
+              pass
           summary = {
             "artifact_tag": "CI_MEASURED_M1",
             "provenance": "Virtualized GitHub-hosted macos-14 (arm64 M1) runner; NOT a bare-metal MEASURED_M1 baseline",
@@ -277,8 +420,14 @@ jobs:
               "model_runner": {"label": "CPU_VERIFIED", "status": st(e("RUNNER_OUTCOME"))},
               "metal_offline_compile": {"label": "CI_MEASURED_M1", "status": st(e("SHADER_OUTCOME")), "shader_count": e("SHADER_COUNT", ""), "files_with_warnings": e("SHADER_WARN", "")},
               "engine_host_metal": {"label": "CI_MEASURED_M1", "status": st(e("HOST_OUTCOME")), "pass_lines": e("HOST_PASS", ""), "fail_lines": e("HOST_FAIL", ""), "nan_or_inf_lines": e("HOST_NAN", ""), "timing_validity": "CI_MEASURED_M1 only (virtualized); not a bare-metal M1 timing baseline"},
-              "m1_bandwidth_probe": {"label": "CI_MEASURED_M1", "status": st(e("PROBE_OUTCOME")), "timing_validity": "CI_MEASURED_M1 only (virtualized); not a bare-metal M1 bandwidth baseline"}
+              "m1_bandwidth_probe": {"label": "CI_MEASURED_M1", "status": st(e("PROBE_OUTCOME")), "timing_validity": "CI_MEASURED_M1 only (virtualized); not a bare-metal M1 bandwidth baseline"},
+              "cycle1_standalone_shaders_10_11": {"label": "CI_MEASURED_M1", "status": st(e("C1_OUTCOME")), "standalone_checked": e("C1_CHECKED", "")},
+              "ab_ternary_vs_q4_mxfp4": {"label": "CI_MEASURED_M1", "step_status": st(e("AB_OUTCOME")), "status": e("AB_TERNARY", ""), "flag": "--ab-ternary-vs-q4"},
+              "ab_kv11_q4_vs_q8_vs_fp16": {"label": "CI_MEASURED_M1", "step_status": st(e("AB_OUTCOME")), "status": e("AB_KV11", ""), "flag": "--ab-mla-kv"},
+              "ab_lm_head_gate_10a_vs_10b": {"label": "CI_MEASURED_M1", "step_status": st(e("AB_OUTCOME")), "status": e("AB_LMHEAD", ""), "flag": "--ab-lm-head-gate"},
+              "ab_m1_ci_ab_all": {"label": "CI_MEASURED_M1", "step_status": st(e("AB_OUTCOME")), "status": e("AB_M1CIAB", ""), "flag": "--m1-ci-ab"}
             },
+            "m1_ci_ab_lines": m1_ci_ab_lines,
             "bare_metal_m1_baseline": "PENDING_M1"
           }
           with open("ci_artifact/summary_CI_MEASURED_M1.json", "w") as f:
@@ -288,6 +437,7 @@ jobs:
           cp -R ci_logs ci_artifact/logs
           [ -f ci_build/apple7_engine.metallib ] && cp ci_build/apple7_engine.metallib ci_artifact/ || true
           grep -h 'M1_GATE|' ci_logs/10_bandwidth_probe.txt > ci_artifact/bandwidth_M1_GATE_lines.txt 2>/dev/null || true
+          cp ci_logs/09b_M1_CI_AB_lines.txt ci_artifact/M1_CI_AB_lines.txt 2>/dev/null || true
 
       - name: "(e) Upload artifact CI_MEASURED_M1"
         if: always()
@@ -341,6 +491,21 @@ jobs:
           grep -h 'M1_GATE|' ci_logs/qwen3_8b_4bit.txt > ci_artifact_qwen/qwen3_M1_GATE_lines.txt || true
           echo "tag=CI_MEASURED_M1 (virtualized runner unless runner_label is bare metal)" >> ci_artifact_qwen/qwen3_M1_GATE_lines.txt
           exit $rc
+      - name: "10a gate: lm_head top-256 SVD energy >= 85% (Qwen3-8B-4bit; informational, non-blocking)"
+        if: always()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p ci_logs ci_artifact_qwen
+          if [ -f tools/lm_head_svd_gate.py ]; then
+            python3 -m pip install --quiet numpy || true
+            python3 tools/lm_head_svd_gate.py --hf-repo mlx-community/Qwen3-8B-4bit --label CI_MEASURED_M1 \
+              --json-out ci_logs/qwen3_svd_gate_10a.json 2>&1 | tee ci_logs/qwen3_svd_gate_10a.txt || true
+            echo "note: the locked 10a gate is the real DeepSeek-V2-Lite lm_head (moe-16b job); this Qwen3-8B result is informational only." | tee -a ci_logs/qwen3_svd_gate_10a.txt
+          else
+            echo "tools/lm_head_svd_gate.py missing; SVD_GATE_10a skipped" | tee ci_logs/qwen3_svd_gate_10a.txt
+          fi
+          cp ci_logs/qwen3_svd_gate_10a.* ci_artifact_qwen/ 2>/dev/null || true
       - name: Upload Qwen3 artifact [CI_MEASURED_M1]
         if: always()
         uses: actions/upload-artifact@v4
@@ -441,6 +606,19 @@ jobs:
           python3 -m pip install --upgrade pip
           python3 -m pip install "mlx==0.33.0" "mlx-lm==0.32.2" "huggingface_hub"
           python3 m1_instrumentation/m1_decode_baseline.py --suite moe 2>&1 | tee ci_logs/moe_16b.txt
+      - name: "10a gate: real DeepSeek-V2-Lite lm_head top-256 SVD energy >= 85% (non-blocking)"
+        if: always()
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          mkdir -p ci_logs
+          if [ -f tools/lm_head_svd_gate.py ]; then
+            python3 -m pip install --quiet numpy || true
+            python3 tools/lm_head_svd_gate.py --hf-repo mlx-community/DeepSeek-V2-Lite-Chat-4bit-mlx --label CI_MEASURED_M1 \
+              --json-out ci_logs/moe_svd_gate_10a.json 2>&1 | tee ci_logs/moe_svd_gate_10a.txt || true
+          else
+            echo "tools/lm_head_svd_gate.py missing; SVD_GATE_10a skipped" | tee ci_logs/moe_svd_gate_10a.txt
+          fi
       - name: Upload 16B MoE artifact
         if: always()
         uses: actions/upload-artifact@v4
