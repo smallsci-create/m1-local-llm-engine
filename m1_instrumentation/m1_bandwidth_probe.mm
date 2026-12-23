@@ -253,7 +253,7 @@ int main(int argc, const char* argv[]) {
         std::printf("maxThreadsPerThreadgroup       : %llu\n",
                     static_cast<unsigned long long>([device maxThreadsPerThreadgroup].width));
         std::printf("thermalState (initial)         : %s\n", thermal_name(thermal_start));
-        std::printf("lowPowerModeEnabled            : %s\n", [pi lowPowerModeEnabled] ? "YES" : "NO");
+        std::printf("lowPowerModeEnabled            : %s\n", [pi isLowPowerModeEnabled] ? "YES" : "NO");
 
         if (buf_bytes > static_cast<uint64_t>([device maxBufferLength])) {
             die("requested buffer of " + std::to_string(buf_bytes) + " bytes exceeds device.maxBufferLength (" +
