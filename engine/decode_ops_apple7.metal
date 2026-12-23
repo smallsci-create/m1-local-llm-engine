@@ -40,7 +40,7 @@ kernel void rmsnorm_f16_f32(
     uint lane                            [[thread_index_in_simdgroup]]
 ) {
     threadgroup float sg_sums[8];
-    threadgroup float shared_inv_rms;
+    threadgroup float shared_inv_rms[1];
 
     // Register cache for dim <= 4096 (16 elems/thread at tg_size=256):
     // eliminates 2nd global load of x and avoids double FP16 rounding on residual add.
@@ -74,11 +74,11 @@ kernel void rmsnorm_f16_f32(
         for (uint s = 0; s < num_sgs; ++s) {
             total_sq += sg_sums[s];
         }
-        shared_inv_rms = rsqrt(total_sq / float(params.dim) + params.eps);
+        shared_inv_rms[0] = rsqrt(total_sq / float(params.dim) + params.eps);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    const float inv_rms = shared_inv_rms;
+    const float inv_rms = shared_inv_rms[0];
     reg_idx = 0u;
     for (uint i = tid; i < params.dim; i += tg_size, ++reg_idx) {
         const float xv = (reg_idx < 16u) ? v_reg[reg_idx] : float(x[i]);
