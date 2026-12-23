@@ -1,0 +1,35 @@
+test_inactive_slots_are_inert (__main__.TestAdaptiveEdgeCases.test_inactive_slots_are_inert) ... ok
+test_invalid_args (__main__.TestAdaptiveEdgeCases.test_invalid_args) ... ok
+test_kept_experts_are_prefix_of_static_topk (__main__.TestAdaptiveEdgeCases.test_kept_experts_are_prefix_of_static_topk) ... ok
+test_kmax_never_exceeded_for_uniform (__main__.TestAdaptiveEdgeCases.test_kmax_never_exceeded_for_uniform) ... ok
+test_kmin_respected_for_super_peaked (__main__.TestAdaptiveEdgeCases.test_kmin_respected_for_super_peaked) ... ok
+test_nucleus_definition_full_mode (__main__.TestAdaptiveEdgeCases.test_nucleus_definition_full_mode) ... ok
+test_nucleus_definition_topk_mode (__main__.TestAdaptiveEdgeCases.test_nucleus_definition_topk_mode) ... ok
+test_pthresh_1_matches_static_exactly (__main__.TestAdaptiveEdgeCases.test_pthresh_1_matches_static_exactly) ... ok
+test_pthresh_1_matches_static_norm_topk_prob (__main__.TestAdaptiveEdgeCases.test_pthresh_1_matches_static_norm_topk_prob) ... ok
+test_weight_modes (__main__.TestAdaptiveEdgeCases.test_weight_modes) ... ok
+test_baselines_match_bounds (__main__.TestByteAccounting.test_baselines_match_bounds) ... ok
+test_caps_reproduce_bounds (__main__.TestByteAccounting.test_caps_reproduce_bounds) ... ok
+test_fixed_bytes (__main__.TestByteAccounting.test_fixed_bytes) ... ok
+test_kavg_6_saves_nothing (__main__.TestByteAccounting.test_kavg_6_saves_nothing) ... ok
+test_routed_shares (__main__.TestByteAccounting.test_routed_shares) ... ok
+test_calibration_hits_target_mixed (__main__.TestCalibrationAndController.test_calibration_hits_target_mixed) ... ok
+test_ema_controller_shifting_stream (__main__.TestCalibrationAndController.test_ema_controller_shifting_stream) ... ok
+test_ema_controller_tracks_target_across_regimes (__main__.TestCalibrationAndController.test_ema_controller_tracks_target_across_regimes) ... ok
+test_dynamic_dispatch_equals_padded (__main__.TestMoELayerSim.test_dynamic_dispatch_equals_padded) ... ok
+test_expert_bytes_exact (__main__.TestMoELayerSim.test_expert_bytes_exact) ... ok
+test_pthresh_1_layer_output_equals_static (__main__.TestMoELayerSim.test_pthresh_1_layer_output_equals_static) ... ok
+test_provenance_fields (__main__.TestProvenance.test_provenance_fields) ... ok
+test_confident_tokens_low_drift (__main__.TestQualityProxies.test_confident_tokens_low_drift) ... ok
+test_high_similarity_mixed (__main__.TestQualityProxies.test_high_similarity_mixed) ... ok
+test_k_monotone_in_threshold (__main__.TestQualityProxies.test_k_monotone_in_threshold) ... ok
+test_pthresh_1_flag (__main__.TestQualityProxies.test_pthresh_1_flag) ... ok
+test_shared_experts_cushion_drift (__main__.TestQualityProxies.test_shared_experts_cushion_drift) ... ok
+test_uncertain_tokens_keep_more_experts (__main__.TestQualityProxies.test_uncertain_tokens_keep_more_experts) ... ok
+test_static_norm_topk_prob_option (__main__.TestStaticRouter.test_static_norm_topk_prob_option) ... ok
+test_static_shapes_and_raw_weights (__main__.TestStaticRouter.test_static_shapes_and_raw_weights) ... ok
+
+----------------------------------------------------------------------
+Ran 30 tests in 48.161s
+
+OK

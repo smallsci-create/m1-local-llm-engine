@@ -1,0 +1,461 @@
+# =============================================================================
+# m1-ci.yml - GitHub Actions Apple Silicon (macos-14, arm64 M1, 3 vCPU, 7 GB RAM,
+#             free tier on public repos) CI for the Apple M1 16 GB local LLM engine.
+#
+# Provenance legend (strict):
+#   CPU_VERIFIED    - compiled/run on a CPU (Linux or macOS); numerical parity only.
+#   CI_MEASURED_M1  - GPU/Metal numbers produced on the VIRTUALIZED GitHub-hosted
+#                     macos-14 M1 runner. NOT a bare-metal baseline.
+#   MEASURED_M1     - reserved for bare-metal Apple M1 hardware runs only. CI never
+#                     emits this tag as a result label.
+#   PENDING_M1      - Metal/GPU path not yet executed on real Apple Silicon.
+#
+# Jobs:
+#   Trigger: workflow_dispatch ONLY (Run 1: pushes/PRs do not start runners).
+#   engine-ci   (always on dispatch)
+#     (a) tools/audit_claims.py claim-language audit (if present)
+#     (b) engine/ CPU tests (cpu_ref_test, model_runner), offline Metal compile of
+#         every engine/*.metal -> .air -> apple7_engine.metallib, engine_host.mm
+#         Metal runtime compile + GPU-vs-CPU correctness / NaN checks
+#     (c) m1_instrumentation/m1_bandwidth_probe.mm (bandwidth + GPU-wireable RAM)
+#     (e) upload structured artifact tagged CI_MEASURED_M1
+#   qwen3-8b-4bit  (workflow_dispatch, input run_qwen3_8b_4bit; ~4.5 GB, fits 7 GB)
+#   tq1-0-floor    (workflow_dispatch, input run_tq1_0; ~2.21 GB, fits 7 GB)
+#   moe-16b        (workflow_dispatch, input run_16b_moe AND larger_runner guard;
+#                   ~9 GB does NOT fit the 7 GB macos-14 runner)
+# =============================================================================
+
+name: M1 CI (macos-14)
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_qwen3_8b_4bit:
+        description: "Run Qwen3-8B-4bit dense decode baseline (~4.5 GB, fits 7 GB macos-14)"
+        type: boolean
+        default: false
+      run_tq1_0:
+        description: "Run llama.cpp TQ1_0 ternary floor (~2.21 GB, fits 7 GB macos-14)"
+        type: boolean
+        default: false
+      run_16b_moe:
+        description: "Run 16B MoE DeepSeek-V2-Lite baseline (~9 GB) - requires larger_runner=true"
+        type: boolean
+        default: false
+      larger_runner:
+        description: "Guard: confirm this run uses a larger runner (>7 GB RAM). Standard macos-14 has 7 GB."
+        type: boolean
+        default: false
+      runner_label:
+        description: "Runner label for the optional model jobs (default macos-14; use a larger runner label for 16B MoE)"
+        type: string
+        default: "macos-14"
+      bandwidth_seconds:
+        description: "Timed seconds for m1_bandwidth_probe (default 30)"
+        type: string
+        default: "30"
+
+permissions:
+  contents: read
+
+env:
+  PROVENANCE_NOTE: "CI_MEASURED_M1 = virtualized GitHub-hosted macos-14 M1 runner, NOT a bare-metal MEASURED_M1 baseline"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  engine-ci:
+    name: Engine CPU + Metal checks (macos-14)
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Prepare log directory and runner provenance
+        run: |
+          set -euo pipefail
+          mkdir -p ci_logs ci_artifact ci_build
+          {
+            echo "runner_label=macos-14"
+            echo "runner_os=${RUNNER_OS:-unknown} runner_arch=${RUNNER_ARCH:-unknown}"
+            echo "uname=$(uname -a)"
+            echo "chip_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+            echo "hw_model=$(sysctl -n hw.model 2>/dev/null || echo unknown)"
+            echo "mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+            echo "ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+            echo "virtualized=YES (GitHub-hosted macos-14)"
+            echo "provenance_gpu=CI_MEASURED_M1"
+            echo "provenance_cpu=CPU_VERIFIED"
+            echo "note=${PROVENANCE_NOTE}"
+            sw_vers || true
+            xcodebuild -version || true
+            xcrun -sdk macosx metal --version || echo "metal toolchain not available via xcrun"
+          } | tee ci_logs/00_runner_provenance.txt
+
+      # (a) claim-language audit -------------------------------------------------
+      - name: "(a) Claim-language audit (tools/audit_claims.py)"
+        id: audit
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          if [ -f tools/audit_claims.py ]; then
+            python3 tools/audit_claims.py 2>&1 | tee ci_logs/01_audit_claims.txt
+            rc=${PIPESTATUS[0]}
+            echo "audit_rc=$rc" >> "$GITHUB_OUTPUT"
+            echo "audit_claims.py exit code: $rc (0=PASS, 1=violations, 2=usage/IO error); reported, non-blocking"
+          else
+            echo "tools/audit_claims.py not present; skipped" | tee ci_logs/01_audit_claims.txt
+            echo "audit_rc=skipped" >> "$GITHUB_OUTPUT"
+          fi
+
+      # (b) CPU tests --------------------------------------------------------------
+      - name: "(b) Build engine CPU binaries [CPU_VERIFIED]"
+        run: |
+          set -euo pipefail
+          cd engine
+          clang++ --version | tee ../ci_logs/02_clang_version.txt
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror cpu_ref_test.cpp -o ../ci_build/cpu_ref_test -lm 2>&1 | tee ../ci_logs/03_build_cpu_ref_test.txt
+          clang++ -std=c++17 -O2 -Wall -Wextra -Werror model_runner.cpp -o ../ci_build/model_runner -lm 2>&1 | tee ../ci_logs/04_build_model_runner.txt
+
+      - name: "(b) Run cpu_ref_test [CPU_VERIFIED]"
+        id: cpu_test
+        run: |
+          set -uo pipefail
+          cd engine
+          ../ci_build/cpu_ref_test 2>&1 | tee ../ci_logs/05_cpu_ref_test.txt
+          rc=${PIPESTATUS[0]}
+          line=$(grep -E 'Result: [0-9]+ / [0-9]+ tests PASSED' ../ci_logs/05_cpu_ref_test.txt | tail -n1 || true)
+          echo "cpu_ref_test_rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "cpu_ref_test_result=${line:-no summary line}" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      - name: "(b) Run model_runner [CPU_VERIFIED]"
+        id: runner
+        run: |
+          set -uo pipefail
+          cd engine
+          ../ci_build/model_runner 2>&1 | tee ../ci_logs/06_model_runner.txt
+          rc=${PIPESTATUS[0]}
+          echo "model_runner_rc=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      # (b) offline Metal shader compile ------------------------------------------
+      - name: "(b) Compile all engine/*.metal -> .air -> apple7_engine.metallib"
+        id: shaders
+        run: |
+          set -uo pipefail
+          cd engine
+          mkdir -p ../ci_build/air
+          shopt -s nullglob
+          srcs=( *.metal )
+          if [ ${#srcs[@]} -eq 0 ]; then echo "no .metal files found"; exit 1; fi
+          airs=()
+          rc=0
+          warns=0
+          : > ../ci_logs/07_metal_compile.txt
+          for f in "${srcs[@]}"; do
+            base=${f%.metal}
+            echo "== xcrun metal: $f" | tee -a ../ci_logs/07_metal_compile.txt
+            # Apple7 / MSL 3.0. Warnings are treated as errors (-Werror).
+            if xcrun -sdk macosx metal -std=metal3.0 -O2 -Wall -Werror -c "$f" -o "../ci_build/air/${base}.air" 2> "../ci_build/metal_${base}.err"; then
+              cat "../ci_build/metal_${base}.err" | tee -a ../ci_logs/07_metal_compile.txt
+              if grep -qi 'warning' "../ci_build/metal_${base}.err"; then warns=$((warns+1)); fi
+              airs+=( "../ci_build/air/${base}.air" )
+              echo "   compiled OK: $f" | tee -a ../ci_logs/07_metal_compile.txt
+            else
+              cat "../ci_build/metal_${base}.err" | tee -a ../ci_logs/07_metal_compile.txt
+              echo "   COMPILE FAILED: $f" | tee -a ../ci_logs/07_metal_compile.txt
+              rc=1
+            fi
+          done
+          if [ $rc -eq 0 ]; then
+            if xcrun -sdk macosx metallib "${airs[@]}" -o ../ci_build/apple7_engine.metallib 2>&1 | tee -a ../ci_logs/07_metal_compile.txt; then
+              ls -la ../ci_build/apple7_engine.metallib | tee -a ../ci_logs/07_metal_compile.txt
+            else
+              echo "metallib link FAILED" | tee -a ../ci_logs/07_metal_compile.txt
+              rc=1
+            fi
+          fi
+          echo "shader_count=${#srcs[@]}" >> "$GITHUB_OUTPUT"
+          echo "shader_warnings=$warns" >> "$GITHUB_OUTPUT"
+          echo "shader_rc=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      # (b) Objective-C++ Metal host ----------------------------------------------
+      - name: "(b) Build engine_host.mm (Objective-C++ Metal host)"
+        run: |
+          set -euo pipefail
+          cd engine
+          clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra \
+            -framework Metal -framework Foundation \
+            engine_host.mm -o ../ci_build/engine_host 2>&1 | tee ../ci_logs/08_build_engine_host.txt
+
+      - name: "(b) Run engine_host Metal shader correctness / NaN checks [CI_MEASURED_M1 timings]"
+        id: host
+        run: |
+          set -uo pipefail
+          # engine_host runtime-compiles the .metal sources from the current directory.
+          cd engine
+          ../ci_build/engine_host 2>&1 | tee ../ci_logs/09_engine_host.txt
+          rc=${PIPESTATUS[0]}
+          cd ..
+          pass=$(grep -c '\[PASS\]' ci_logs/09_engine_host.txt || true)
+          fail=$(grep -c '\[FAIL\]' ci_logs/09_engine_host.txt || true)
+          nan=$(grep -ciE '(^|[^a-z])nan([^a-z]|$)|(^|[^a-z])inf([^a-z]|$)' ci_logs/09_engine_host.txt || true)
+          echo "engine_host_rc=$rc" >> "$GITHUB_OUTPUT"
+          echo "engine_host_pass=$pass" >> "$GITHUB_OUTPUT"
+          echo "engine_host_fail=$fail" >> "$GITHUB_OUTPUT"
+          echo "engine_host_nan_lines=$nan" >> "$GITHUB_OUTPUT"
+          echo "Timing lines above are CI_MEASURED_M1 (virtualized macos-14), NOT a bare-metal MEASURED_M1 baseline."
+          if ! grep -q 'ALL PASSED' ci_logs/09_engine_host.txt; then rc=1; fi
+          if [ "$fail" -ne 0 ] || [ "$nan" -ne 0 ]; then rc=1; fi
+          exit $rc
+
+      # (c) bandwidth probe --------------------------------------------------------
+      - name: "(c) Build and run m1_instrumentation/m1_bandwidth_probe.mm [CI_MEASURED_M1]"
+        id: probe
+        run: |
+          set -uo pipefail
+          probe=m1_instrumentation/m1_bandwidth_probe.mm
+          if [ ! -f "$probe" ]; then
+            probe=$(find . -name m1_bandwidth_probe.mm -not -path './listening-post-src/*' | head -n1)
+          fi
+          echo "probe_path=$probe" | tee ci_logs/10_bandwidth_probe.txt
+          if [ -z "$probe" ] || [ ! -f "$probe" ]; then
+            echo "m1_bandwidth_probe.mm not found" | tee -a ci_logs/10_bandwidth_probe.txt
+            echo "probe_rc=missing" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -framework Metal -framework Foundation \
+            "$probe" -o ci_build/m1_bandwidth_probe 2>&1 | tee -a ci_logs/10_bandwidth_probe.txt
+          secs="${{ github.event.inputs.bandwidth_seconds || '30' }}"
+          ./ci_build/m1_bandwidth_probe --seconds "$secs" 2>&1 | tee -a ci_logs/10_bandwidth_probe.txt
+          rc=${PIPESTATUS[0]}
+          echo "Bandwidth / memory lines above are CI_MEASURED_M1 (virtualized macos-14), NOT a bare-metal MEASURED_M1 baseline."
+          echo "probe_rc=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
+
+      # (e) structured summary + artifact -------------------------------------------
+      - name: "(e) Write structured CI_MEASURED_M1 summary"
+        if: always()
+        env:
+          AUDIT_RC: ${{ steps.audit.outputs.audit_rc }}
+          CPU_OUTCOME: ${{ steps.cpu_test.outcome }}
+          CPU_RESULT: ${{ steps.cpu_test.outputs.cpu_ref_test_result }}
+          RUNNER_OUTCOME: ${{ steps.runner.outcome }}
+          SHADER_OUTCOME: ${{ steps.shaders.outcome }}
+          SHADER_COUNT: ${{ steps.shaders.outputs.shader_count }}
+          SHADER_WARN: ${{ steps.shaders.outputs.shader_warnings }}
+          HOST_OUTCOME: ${{ steps.host.outcome }}
+          HOST_PASS: ${{ steps.host.outputs.engine_host_pass }}
+          HOST_FAIL: ${{ steps.host.outputs.engine_host_fail }}
+          HOST_NAN: ${{ steps.host.outputs.engine_host_nan_lines }}
+          PROBE_OUTCOME: ${{ steps.probe.outcome }}
+        run: |
+          set -uo pipefail
+          export CHIP="$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+          python3 - <<'PY'
+          import json, os
+          def st(v):
+              return {"success": "PASS", "failure": "FAIL", "skipped": "SKIPPED", "cancelled": "CANCELLED"}.get(v or "", v or "UNKNOWN")
+          e = os.environ.get
+          summary = {
+            "artifact_tag": "CI_MEASURED_M1",
+            "provenance": "Virtualized GitHub-hosted macos-14 (arm64 M1) runner; NOT a bare-metal MEASURED_M1 baseline",
+            "legend": {
+              "CPU_VERIFIED": "CPU compile/run numerical parity (no GPU)",
+              "CI_MEASURED_M1": "Metal GPU result on virtualized GitHub macos-14 runner",
+              "MEASURED_M1": "bare-metal Apple M1 hardware only; never produced by this CI",
+              "PENDING_M1": "Metal path not yet run on Apple Silicon"
+            },
+            "commit": e("GITHUB_SHA", ""),
+            "event": e("GITHUB_EVENT_NAME", ""),
+            "chip_brand": e("CHIP", "unknown"),
+            "steps": {
+              "audit_claims": {"label": "CPU_VERIFIED", "exit_code": e("AUDIT_RC", "")},
+              "cpu_ref_test": {"label": "CPU_VERIFIED", "status": st(e("CPU_OUTCOME")), "result": e("CPU_RESULT", "")},
+              "model_runner": {"label": "CPU_VERIFIED", "status": st(e("RUNNER_OUTCOME"))},
+              "metal_offline_compile": {"label": "CI_MEASURED_M1", "status": st(e("SHADER_OUTCOME")), "shader_count": e("SHADER_COUNT", ""), "files_with_warnings": e("SHADER_WARN", "")},
+              "engine_host_metal": {"label": "CI_MEASURED_M1", "status": st(e("HOST_OUTCOME")), "pass_lines": e("HOST_PASS", ""), "fail_lines": e("HOST_FAIL", ""), "nan_or_inf_lines": e("HOST_NAN", ""), "timing_validity": "CI_MEASURED_M1 only (virtualized); not a bare-metal M1 timing baseline"},
+              "m1_bandwidth_probe": {"label": "CI_MEASURED_M1", "status": st(e("PROBE_OUTCOME")), "timing_validity": "CI_MEASURED_M1 only (virtualized); not a bare-metal M1 bandwidth baseline"}
+            },
+            "bare_metal_m1_baseline": "PENDING_M1"
+          }
+          with open("ci_artifact/summary_CI_MEASURED_M1.json", "w") as f:
+              json.dump(summary, f, indent=2)
+          print(json.dumps(summary, indent=2))
+          PY
+          cp -R ci_logs ci_artifact/logs
+          [ -f ci_build/apple7_engine.metallib ] && cp ci_build/apple7_engine.metallib ci_artifact/ || true
+          grep -h 'M1_GATE|' ci_logs/10_bandwidth_probe.txt > ci_artifact/bandwidth_M1_GATE_lines.txt 2>/dev/null || true
+
+      - name: "(e) Upload artifact CI_MEASURED_M1"
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CI_MEASURED_M1-engine-${{ github.run_id }}
+          path: ci_artifact/
+          if-no-files-found: warn
+
+  # ---------------------------------------------------------------------------
+  # (d) Optional model jobs (workflow_dispatch only)
+  # ---------------------------------------------------------------------------
+  qwen3-8b-4bit:
+    name: "Optional: Qwen3-8B-4bit decode baseline (~4.5 GB)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_qwen3_8b_4bit }}
+    runs-on: ${{ inputs.runner_label || 'macos-14' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download Qwen3-8B-4bit model (~4.5 GB) into the HF cache
+        timeout-minutes: 15
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci_logs
+          python3 -m pip install --quiet "huggingface_hub"
+          python3 - <<'PY' 2>&1 | tee ci_logs/qwen3_download.txt
+          import os, time
+          from huggingface_hub import snapshot_download
+          t0 = time.time()
+          path = snapshot_download(
+              repo_id="mlx-community/Qwen3-8B-4bit",
+              revision="545dc4251c05440727734bcd94334791f6ab0192",
+              token=os.environ.get("HF_TOKEN") or None,
+          )
+          print(f"downloaded mlx-community/Qwen3-8B-4bit -> {path} in {time.time() - t0:.1f} s")
+          PY
+      - name: Run dense Qwen3-8B-4bit baseline [CI_MEASURED_M1 on macos-14]
+        run: |
+          set -uo pipefail
+          mkdir -p ci_logs ci_artifact_qwen
+          echo "${PROVENANCE_NOTE}" | tee ci_logs/qwen3_provenance.txt
+          python3 -m venv .venv_ci
+          . .venv_ci/bin/activate
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "mlx==0.33.0" "mlx-lm==0.32.2" "huggingface_hub"
+          python3 m1_instrumentation/m1_decode_baseline.py --suite dense 2>&1 | tee ci_logs/qwen3_8b_4bit.txt
+          rc=${PIPESTATUS[0]}
+          cp -R ci_logs ci_artifact_qwen/
+          grep -h 'M1_GATE|' ci_logs/qwen3_8b_4bit.txt > ci_artifact_qwen/qwen3_M1_GATE_lines.txt || true
+          echo "tag=CI_MEASURED_M1 (virtualized runner unless runner_label is bare metal)" >> ci_artifact_qwen/qwen3_M1_GATE_lines.txt
+          exit $rc
+      - name: Upload Qwen3 artifact [CI_MEASURED_M1]
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CI_MEASURED_M1-qwen3-8b-4bit-${{ github.run_id }}
+          path: ci_artifact_qwen/
+          if-no-files-found: warn
+
+  tq1-0-floor:
+    name: "Optional: llama.cpp TQ1_0 floor (~2.21 GB)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_tq1_0 }}
+    runs-on: ${{ inputs.runner_label || 'macos-14' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download llama.cpp TQ1_0 model (~2.21 GB) to the path m1_tq1_floor.sh reuses
+        timeout-minutes: 15
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci_logs
+          # m1_tq1_floor.sh stores the model at ${M1_GATE_DIR:-$HOME/m1_instrumentation}/models/<file>
+          # and skips its own download when the file already has the pinned byte size (sha256 is
+          # still verified by the script).
+          model_dir="${M1_GATE_DIR:-$HOME/m1_instrumentation}/models"
+          mkdir -p "$model_dir"
+          out="$model_dir/Llama3-8B-1.58-100B-tokens-TQ1_0.gguf"
+          url="https://huggingface.co/brunopio/Llama3-8B-1.58-100B-tokens-GGUF/resolve/d0edcae1715f2be182b9885a9d8ef8209f2d74d9/Llama3-8B-1.58-100B-tokens-TQ1_0.gguf"
+          # Token passed via a curl config on stdin so it never appears on the command line or in logs.
+          if [ -n "${HF_TOKEN:-}" ]; then
+            printf 'header = "Authorization: Bearer %s"\n' "$HF_TOKEN" | curl -K - -L --fail --retry 3 -o "$out.part" "$url" 2>&1 | tee ci_logs/tq1_download.txt
+          else
+            curl -L --fail --retry 3 -o "$out.part" "$url" 2>&1 | tee ci_logs/tq1_download.txt
+          fi
+          mv "$out.part" "$out"
+          ls -l "$out" | tee -a ci_logs/tq1_download.txt
+      - name: Run llama.cpp TQ1_0 floor [CI_MEASURED_M1 on macos-14]
+        run: |
+          set -uo pipefail
+          mkdir -p ci_logs ci_artifact_tq1
+          echo "${PROVENANCE_NOTE}" | tee ci_logs/tq1_provenance.txt
+          bash m1_instrumentation/m1_tq1_floor.sh 2>&1 | tee ci_logs/tq1_floor.txt
+          rc=${PIPESTATUS[0]}
+          cp -R ci_logs ci_artifact_tq1/
+          grep -h 'M1_GATE|' ci_logs/tq1_floor.txt > ci_artifact_tq1/tq1_M1_GATE_lines.txt || true
+          echo "tag=CI_MEASURED_M1 (virtualized runner unless runner_label is bare metal)" >> ci_artifact_tq1/tq1_M1_GATE_lines.txt
+          exit $rc
+      - name: Upload TQ1_0 artifact [CI_MEASURED_M1]
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CI_MEASURED_M1-tq1-0-${{ github.run_id }}
+          path: ci_artifact_tq1/
+          if-no-files-found: warn
+
+  moe-16b:
+    name: "Optional: 16B MoE (~9 GB) - larger runner guard"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_16b_moe && inputs.larger_runner }}
+    runs-on: ${{ inputs.runner_label || 'macos-14' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download 16B MoE DeepSeek-V2-Lite-Chat-4bit model (~8.84 GB) into the HF cache
+        timeout-minutes: 15
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p ci_logs
+          python3 -m pip install --quiet "huggingface_hub"
+          python3 - <<'PY' 2>&1 | tee ci_logs/moe_download.txt
+          import os, time
+          from huggingface_hub import snapshot_download
+          t0 = time.time()
+          path = snapshot_download(
+              repo_id="mlx-community/DeepSeek-V2-Lite-Chat-4bit-mlx",
+              revision="a33a8ad64477b9ca7a65b6dc1d8c06c997f87216",
+              token=os.environ.get("HF_TOKEN") or None,
+          )
+          print(f"downloaded mlx-community/DeepSeek-V2-Lite-Chat-4bit-mlx -> {path} in {time.time() - t0:.1f} s")
+          PY
+      - name: Guard against 7 GB macos-14 runner
+        run: |
+          set -euo pipefail
+          mem=$(sysctl -n hw.memsize)
+          echo "hw.memsize=$mem"
+          if [ "$mem" -lt 12000000000 ]; then
+            echo "FAIL: 16B MoE (~9 GB) needs a larger runner; this runner has < 12 GB RAM."
+            exit 1
+          fi
+      - name: Run 16B MoE decode baseline
+        run: |
+          set -uo pipefail
+          mkdir -p ci_logs
+          python3 -m venv .venv_ci
+          . .venv_ci/bin/activate
+          python3 -m pip install --upgrade pip
+          python3 -m pip install "mlx==0.33.0" "mlx-lm==0.32.2" "huggingface_hub"
+          python3 m1_instrumentation/m1_decode_baseline.py --suite moe 2>&1 | tee ci_logs/moe_16b.txt
+      - name: Upload 16B MoE artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CI_MEASURED_M1-moe-16b-${{ github.run_id }}
+          path: ci_logs/
+          if-no-files-found: warn
+
+  moe-16b-skipped:
+    name: "16B MoE skipped (needs larger runner)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_16b_moe && !inputs.larger_runner }}
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - name: Explain skip
+        run: |
+          echo "16B MoE DeepSeek-V2-Lite (~9 GB) is skipped: it does not fit the 7 GB macos-14 runner."
+          echo "Re-dispatch with run_16b_moe=true, larger_runner=true and runner_label set to a larger runner."

@@ -1,0 +1,148 @@
+== 1. Block size / bpw accounting
+sizeof(Sparse2to4Q4G64Block) = 28 bytes
+PASS  sizeof == 28
+bpw sparse = 3.5000 (28*8/64), bpw dense Q4G64 = 4.5000 (36*8/64), ratio = 0.777778, reduction = 22.2222%
+PASS  bpw == 3.50 exactly
+PASS  dense bpw == 4.50
+components per 64 orig weights: kept=16 B (2.00 bpw) idx=8 B (1.00 bpw) scale+bias=4 B (0.50 bpw)
+PASS  16 + 8 + 4 == 28
+
+== 2. Packing round-trip of field accessors / nibble layout
+PASS  meta/q nibble accessors independent and ordered as documented
+PASS  branchless sel4 picks x[i] for i=0..3
+PASS  FP16 bit round trip
+
+== 3. 2:4 sparsity invariant + dequant consistency + model shapes
+DeepSeek-V2-Lite 2048x1408   blocks=45056 groups=720896 bad_index=0 bytes=1261568 (3.5000 bpw)
+PASS  DeepSeek-V2-Lite 2048x1408: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  DeepSeek-V2-Lite 2048x1408: stored bytes == M*nb*28
+PASS  DeepSeek-V2-Lite 2048x1408: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  DeepSeek-V2-Lite 2048x1408: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=7.210e-07 max_rel=8.747e-05 | naive-sparse vs dense max_abs=1.051e-07
+PASS  DeepSeek-V2-Lite 2048x1408: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  DeepSeek-V2-Lite 2048x1408: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=3.522e-07 max_rel=3.636e-05
+PASS  DeepSeek-V2-Lite 2048x1408: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=1261568 dense_q4=1622016 saved=22.22% (weights=2883584)
+DeepSeek-V2-Lite 1408x2048   blocks=45056 groups=720896 bad_index=0 bytes=1261568 (3.5000 bpw)
+PASS  DeepSeek-V2-Lite 1408x2048: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  DeepSeek-V2-Lite 1408x2048: stored bytes == M*nb*28
+PASS  DeepSeek-V2-Lite 1408x2048: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  DeepSeek-V2-Lite 1408x2048: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=6.864e-07 max_rel=1.701e-04 | naive-sparse vs dense max_abs=1.126e-07
+PASS  DeepSeek-V2-Lite 1408x2048: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  DeepSeek-V2-Lite 1408x2048: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=5.376e-07 max_rel=2.028e-04
+PASS  DeepSeek-V2-Lite 1408x2048: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=1261568 dense_q4=1622016 saved=22.22% (weights=2883584)
+DeepSeek-V2-Lite 2048x2048   blocks=65536 groups=1048576 bad_index=0 bytes=1835008 (3.5000 bpw)
+PASS  DeepSeek-V2-Lite 2048x2048: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  DeepSeek-V2-Lite 2048x2048: stored bytes == M*nb*28
+PASS  DeepSeek-V2-Lite 2048x2048: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  DeepSeek-V2-Lite 2048x2048: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=9.725e-07 max_rel=9.889e-05 | naive-sparse vs dense max_abs=1.091e-07
+PASS  DeepSeek-V2-Lite 2048x2048: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  DeepSeek-V2-Lite 2048x2048: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=6.346e-07 max_rel=8.520e-05
+PASS  DeepSeek-V2-Lite 2048x2048: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=1835008 dense_q4=2359296 saved=22.22% (weights=4194304)
+DeepSeek-V2-Lite 2048x10944  blocks=350208 groups=5603328 bad_index=0 bytes=9805824 (3.5000 bpw)
+PASS  DeepSeek-V2-Lite 2048x10944: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  DeepSeek-V2-Lite 2048x10944: stored bytes == M*nb*28
+PASS  DeepSeek-V2-Lite 2048x10944: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  DeepSeek-V2-Lite 2048x10944: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=2.929e-06 max_rel=1.077e-04 | naive-sparse vs dense max_abs=2.377e-07
+PASS  DeepSeek-V2-Lite 2048x10944: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  DeepSeek-V2-Lite 2048x10944: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=3.326e-06 max_rel=9.550e-05
+PASS  DeepSeek-V2-Lite 2048x10944: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=9805824 dense_q4=12607488 saved=22.22% (weights=22413312)
+Qwen3-8B 4096x4096           blocks=262144 groups=4194304 bad_index=0 bytes=7340032 (3.5000 bpw)
+PASS  Qwen3-8B 4096x4096: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  Qwen3-8B 4096x4096: stored bytes == M*nb*28
+PASS  Qwen3-8B 4096x4096: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  Qwen3-8B 4096x4096: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=1.514e-06 max_rel=3.140e-04 | naive-sparse vs dense max_abs=1.191e-07
+PASS  Qwen3-8B 4096x4096: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  Qwen3-8B 4096x4096: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=1.219e-06 max_rel=1.010e-04
+PASS  Qwen3-8B 4096x4096: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=7340032 dense_q4=9437184 saved=22.22% (weights=16777216)
+Qwen3-8B 4096x12288          blocks=786432 groups=12582912 bad_index=0 bytes=22020096 (3.5000 bpw)
+PASS  Qwen3-8B 4096x12288: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  Qwen3-8B 4096x12288: stored bytes == M*nb*28
+PASS  Qwen3-8B 4096x12288: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  Qwen3-8B 4096x12288: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=3.927e-06 max_rel=5.503e-04 | naive-sparse vs dense max_abs=2.641e-07
+PASS  Qwen3-8B 4096x12288: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  Qwen3-8B 4096x12288: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=3.883e-06 max_rel=2.340e-04
+PASS  Qwen3-8B 4096x12288: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=22020096 dense_q4=28311552 saved=22.22% (weights=50331648)
+Qwen3-8B 12288x4096          blocks=786432 groups=12582912 bad_index=0 bytes=22020096 (3.5000 bpw)
+PASS  Qwen3-8B 12288x4096: 2:4 invariant (0<=i0<i1<=3) in every group
+PASS  Qwen3-8B 12288x4096: stored bytes == M*nb*28
+PASS  Qwen3-8B 12288x4096: dequant: pruned positions == 0, kept == scale*q+bias
+PASS  Qwen3-8B 12288x4096: stored indices == top-2 |w| selection
+   FP32 x: factored vs dense-ref max_abs=1.652e-06 max_rel=2.044e-04 | naive-sparse vs dense max_abs=2.215e-07
+PASS  Qwen3-8B 12288x4096: factored-FMA == dense dequant GEMV (FP32, 1e-5)
+PASS  Qwen3-8B 12288x4096: naive sparse == dense dequant GEMV (1e-5)
+   FP16 x: factored vs dense-ref max_abs=1.353e-06 max_rel=2.116e-04
+PASS  Qwen3-8B 12288x4096: factored-FMA == dense dequant GEMV (FP16 x, 1e-2)
+   bytes: sparse=22020096 dense_q4=28311552 saved=22.22% (weights=50331648)
+
+== 4. Edge cases
+all-zero weights                       Kp=256 bad_index=0 max_abs=0.000e+00 max_rel=0.000e+00
+PASS  all-zero weights: 2:4 invariant
+PASS  all-zero weights: factored == dense ref
+PASS  all-zero weights -> zero output
+negative scale/bias override           Kp=512 bad_index=0 max_abs=6.049e-07 max_rel=5.975e-05
+PASS  negative scale/bias override: 2:4 invariant
+PASS  negative scale/bias override: factored == dense ref
+extreme activations (1e3)              Kp=512 bad_index=0 max_abs=1.990e-04 max_rel=8.834e-06
+PASS  extreme activations (1e3): 2:4 invariant
+PASS  extreme activations (1e3): factored == dense ref
+extreme activations (1e-3)             Kp=512 bad_index=0 max_abs=2.009e-10 max_rel=0.000e+00
+PASS  extreme activations (1e-3): 2:4 invariant
+PASS  extreme activations (1e-3): factored == dense ref
+unaligned K=100 (not multiple of 64)   Kp=128 bad_index=0 max_abs=6.250e-08 max_rel=4.956e-07
+PASS  unaligned K=100 (not multiple of 64): 2:4 invariant
+PASS  unaligned K=100 (not multiple of 64): factored == dense ref
+unaligned K=10946                      Kp=11008 bad_index=0 max_abs=1.219e-06 max_rel=2.136e-06
+PASS  unaligned K=10946: 2:4 invariant
+PASS  unaligned K=10946: factored == dense ref
+K=4 (single group of 4)                Kp=64 bad_index=0 max_abs=1.936e-09 max_rel=5.953e-08
+PASS  K=4 (single group of 4): 2:4 invariant
+PASS  K=4 (single group of 4): factored == dense ref
+M=1 K=64                               Kp=64 bad_index=0 max_abs=8.930e-09 max_rel=7.268e-08
+PASS  M=1 K=64: 2:4 invariant
+PASS  M=1 K=64: factored == dense ref
+unaligned M=17 K=1408                  Kp=1408 bad_index=0 max_abs=5.069e-07 max_rel=2.522e-06
+PASS  unaligned M=17 K=1408: 2:4 invariant
+PASS  unaligned M=17 K=1408: factored == dense ref
+constant weights                       Kp=128 bad_index=0 max_abs=2.795e-07 max_rel=1.416e-07
+PASS  constant weights: 2:4 invariant
+PASS  constant weights: factored == dense ref
+ties / duplicate magnitudes            Kp=128 bad_index=0 max_abs=5.468e-07 max_rel=1.212e-07
+PASS  ties / duplicate magnitudes: 2:4 invariant
+PASS  ties / duplicate magnitudes: factored == dense ref
+large dynamic range weights            Kp=1024 bad_index=0 max_abs=7.045e-06 max_rel=1.744e-06
+PASS  large dynamic range weights: 2:4 invariant
+PASS  large dynamic range weights: factored == dense ref
+
+== 5. Small-batch M=1..4 factored GEMM vs dense ref
+Mb=1 max_abs=4.868e-07
+PASS  batch Mb=1 factored GEMM == dense ref
+Mb=2 max_abs=6.436e-07
+PASS  batch Mb=2 factored GEMM == dense ref
+Mb=3 max_abs=6.491e-07
+PASS  batch Mb=3 factored GEMM == dense ref
+Mb=4 max_abs=5.372e-07
+PASS  batch Mb=4 factored GEMM == dense ref
+
+== 6. Quantization sanity: kept-value reconstruction error bounded by scale/2
+max |recon err| / scale on kept values = 0.5000 (expect <= ~0.5 + fp16 rounding)
+PASS  kept reconstruction error <= 0.55 * scale
+
+SUMMARY max_abs(FP32 shapes)=3.927e-06 max_rel(FP32 shapes)=5.503e-04 | max_abs(FP16 x)=3.883e-06 max_rel(FP16 x)=2.340e-04 | naive-vs-dense max_abs=2.641e-07
+RESULT pass=86 fail=0

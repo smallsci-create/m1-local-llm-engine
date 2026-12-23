@@ -1,0 +1,9 @@
+== py_compile
+py_compile: PASS
+== MSL syntax check (clang++ -fsyntax-only, local msl_shim.h)
+exp010_ternary_bitplane/exp010_ternary_gemv.metal: PASS (0 warnings)
+exp008_lut_gemv/exp008_lut_gemv.metal: PASS (0 warnings)
+== Objective-C++ syntax check (clang++ -fsyntax-only, local Foundation/Metal stubs)
+exp010_ternary_bitplane/exp010_bench.mm: PASS (0 warnings)
+exp008_lut_gemv/exp008_bench.mm: PASS (0 warnings)
+STATIC_CHECK_OVERALL: PASS

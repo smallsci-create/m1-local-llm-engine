@@ -1,0 +1,73 @@
+=== EXP-014 bench_m1.py : DRY RUN (no M1 measurement performed) ===
+platform    : Linux-6.12.115+-x86_64-with-glibc2.41 / x86_64
+EXP_ID      : EXP-014
+family      : data-movement
+builder     : B (Structural)
+bottleneck  : decode
+kill        : kill if < +0.3 tok/s decode at 4K, or if quantized-KV dequant overhead makes it slower than FP16 KV, or top-1 agreement < 92%
+budget      : 45min build / 10min run
+source_ref  : https://github.com/ml-explore/mlx-examples/pull/1075 ; https://arxiv.org/abs/2402.02750 ; https://arxiv.org/abs/2405.04532
+target      : Apple M1 8-core GPU, 32 KB threadgroup memory, SIMD 32, 68.25 GB/s spec
+pins        : mlx==0.33.0 mlx-lm==0.32.2 Qwen3-8B-4bit@545dc425 DeepSeek-V2-Lite-Chat-4bit-mlx@a33a8ad6
+M1 timings  : PENDING_M1
+
+model                        ctx      FP16 KV B      Q8 aff B   Q8 s-only B      Q4 aff B   Q4 s-only B FP16/Q8aff FP16/Q4aff
+-----------------------------------------------------------------------------------------------------------------------------
+qwen3_8b                    1024    150,994,944    84,934,656    80,216,064    47,185,920    42,467,328      1.778      3.200
+qwen3_8b                    4096    603,979,776   339,738,624   320,864,256   188,743,680   169,869,312      1.778      3.200
+dsv2_lite_decompressed      1024    283,115,520   159,252,480   150,405,120    88,473,600    79,626,240      1.778      3.200
+dsv2_lite_decompressed      4096  1,132,462,080   637,009,920   601,620,480   353,894,400   318,504,960      1.778      3.200
+dsv2_lite_mla_latent        1024     31,850,496    17,915,904    16,920,576     9,953,280     8,957,952      1.778      3.200
+dsv2_lite_mla_latent        4096    127,401,984    71,663,616    67,682,304    39,813,120    35,831,808      1.778      3.200
+
+Modeled bandwidth ceilings (NOT measurements; M1 tok/s = PENDING_M1):
+model                        ctx  weights GB  FP16 tok/s  Q8 tok/s  Q4 tok/s  Q8 delta  Q4 delta
+------------------------------------------------------------------------------------------------
+qwen3_8b                    1024       4.585       11.61     11.78     11.87     +0.16     +0.26
+qwen3_8b                    4096       4.585       10.60     11.17     11.52     +0.57     +0.92
+dsv2_lite_decompressed      1024       1.350       33.68     36.44     38.23     +2.76     +4.56
+dsv2_lite_decompressed      4096       1.350       22.16     27.68     32.28     +5.52    +10.12
+dsv2_lite_mla_latent        1024       1.350       39.80     40.21     40.44     +0.41     +0.64
+dsv2_lite_mla_latent        4096       1.350       37.23     38.69     39.57     +1.46     +2.35
+  (ceiling = 55 GB/s / (active weight bytes + KV bytes); ignores dequant ALU,
+   launches and non-attention overhead. DeepSeek active weights 1.35 GB = task estimate.)
+
+Planned M1 measurements (protocol.md: 4096 prompt tokens, greedy, 128 generated,
+1 warm-up + 3 timed runs):
+  e2e   suite=dense ctx=4096  kv_bits=None kv_group_size=None decode_tok_s=PENDING_M1
+  e2e   suite=dense ctx=4096  kv_bits=8    kv_group_size=32   decode_tok_s=PENDING_M1
+  e2e   suite=dense ctx=4096  kv_bits=8    kv_group_size=64   decode_tok_s=PENDING_M1
+  e2e   suite=dense ctx=4096  kv_bits=4    kv_group_size=32   decode_tok_s=PENDING_M1
+  e2e   suite=dense ctx=4096  kv_bits=4    kv_group_size=64   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=1024  kv_bits=None kv_group_size=None decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=1024  kv_bits=8    kv_group_size=32   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=1024  kv_bits=8    kv_group_size=64   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=1024  kv_bits=4    kv_group_size=32   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=1024  kv_bits=4    kv_group_size=64   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=4096  kv_bits=None kv_group_size=None decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=4096  kv_bits=8    kv_group_size=32   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=4096  kv_bits=8    kv_group_size=64   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=4096  kv_bits=4    kv_group_size=32   decode_tok_s=PENDING_M1
+  e2e   suite=moe   ctx=4096  kv_bits=4    kv_group_size=64   decode_tok_s=PENDING_M1
+  micro shape=qwen3_8b                 ctx=1024  kernel=fp16_sdpa                  us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=1024  kernel=mlx_lm_q8_sdpa             us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=1024  kernel=mlx_lm_q4_sdpa             us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=1024  kernel=fused_kv_q8_decode_splitk  us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=1024  kernel=fused_kv_q4_decode_splitk  us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=4096  kernel=fp16_sdpa                  us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=4096  kernel=mlx_lm_q8_sdpa             us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=4096  kernel=mlx_lm_q4_sdpa             us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=4096  kernel=fused_kv_q8_decode_splitk  us_per_call=PENDING_M1
+  micro shape=qwen3_8b                 ctx=4096  kernel=fused_kv_q4_decode_splitk  us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=1024  kernel=fp16_sdpa                  us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=1024  kernel=mlx_lm_q8_sdpa             us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=1024  kernel=mlx_lm_q4_sdpa             us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=1024  kernel=fused_kv_q8_decode_splitk  us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=1024  kernel=fused_kv_q4_decode_splitk  us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=4096  kernel=fp16_sdpa                  us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=4096  kernel=mlx_lm_q8_sdpa             us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=4096  kernel=mlx_lm_q4_sdpa             us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=4096  kernel=fused_kv_q8_decode_splitk  us_per_call=PENDING_M1
+  micro shape=dsv2_lite_decompressed   ctx=4096  kernel=fused_kv_q4_decode_splitk  us_per_call=PENDING_M1
+
+STATUS: PENDING_M1

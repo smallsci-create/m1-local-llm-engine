@@ -1,0 +1,411 @@
+{
+  "provenance": {
+    "candidate": 5,
+    "name": "Adaptive Top-K MoE (cumulative-probability-mass routing)",
+    "origin": "CUSTOM",
+    "mechanism_novel": "NO",
+    "hardware_timings": "PENDING_M1"
+  },
+  "config": {
+    "n_tokens": 1024,
+    "target_k": 3.0,
+    "mass_mode": "full",
+    "renorm": "none",
+    "sim_hidden": 256,
+    "sim_intermediate": 176,
+    "seed": 0
+  },
+  "calibration": {
+    "regime": "mixed",
+    "p_thresh": 0.252197265625,
+    "K_avg_calibration": 3.0
+  },
+  "fixed_threshold": {
+    "peaked": {
+      "n_tokens": 1024,
+      "mean_router_entropy_nats": 2.12249908921578,
+      "K_avg": 1.2099609375,
+      "K_hist": {
+        "K=1": 0.873046875,
+        "K=2": 0.0712890625,
+        "K=3": 0.033203125,
+        "K=4": 0.0185546875,
+        "K=5": 0.0029296875,
+        "K=6": 0.0009765625
+      },
+      "retained_top6_mass_mean": 0.6897999209518284,
+      "moe_out_rel_l2_mean": 0.13031748676646437,
+      "moe_out_rel_l2_p95": 0.3176227565527835,
+      "moe_out_cosine_mean": 0.9869685171859396,
+      "moe_out_cosine_min": 0.8864115862206512,
+      "routed_only_rel_l2_mean": 0.31272377931608286,
+      "routed_only_cosine_mean": 0.9215217755093105,
+      "logit_KL_proxy_mean": 0.005739459019659023,
+      "logit_KL_proxy_p95": 0.022160885377133517,
+      "top1_preservation_proxy": 0.8701171875,
+      "routed_bytes_per_token": 153080928.0,
+      "routed_bytes_saved_per_token": 606022560.0,
+      "routed_bytes_saved_fraction": 0.79833984375
+    },
+    "mixed": {
+      "n_tokens": 1024,
+      "mean_router_entropy_nats": 3.1479618945088763,
+      "K_avg": 2.9501953125,
+      "K_hist": {
+        "K=1": 0.3310546875,
+        "K=2": 0.2109375,
+        "K=3": 0.1171875,
+        "K=4": 0.0634765625,
+        "K=5": 0.072265625,
+        "K=6": 0.205078125
+      },
+      "retained_top6_mass_mean": 0.7205199777905,
+      "moe_out_rel_l2_mean": 0.08839181987775789,
+      "moe_out_rel_l2_p95": 0.23058561247608922,
+      "moe_out_cosine_mean": 0.9932776839996685,
+      "moe_out_cosine_min": 0.9304419094140663,
+      "routed_only_rel_l2_mean": 0.3102157506045339,
+      "routed_only_cosine_mean": 0.9216350623333166,
+      "logit_KL_proxy_mean": 0.0026307972082571024,
+      "logit_KL_proxy_p95": 0.010777940967727422,
+      "top1_preservation_proxy": 0.9013671875,
+      "routed_bytes_per_token": 373250592.0,
+      "routed_bytes_saved_per_token": 385852896.0,
+      "routed_bytes_saved_fraction": 0.50830078125
+    },
+    "flat": {
+      "n_tokens": 1024,
+      "mean_router_entropy_nats": 4.098380373088473,
+      "K_avg": 6.0,
+      "K_hist": {
+        "K=1": 0.0,
+        "K=2": 0.0,
+        "K=3": 0.0,
+        "K=4": 0.0,
+        "K=5": 0.0,
+        "K=6": 1.0
+      },
+      "retained_top6_mass_mean": 1.0,
+      "moe_out_rel_l2_mean": 0.0,
+      "moe_out_rel_l2_p95": 0.0,
+      "moe_out_cosine_mean": 1.0,
+      "moe_out_cosine_min": 0.9999999999999998,
+      "routed_only_rel_l2_mean": 0.0,
+      "routed_only_cosine_mean": 1.0,
+      "logit_KL_proxy_mean": 0.0,
+      "logit_KL_proxy_p95": 0.0,
+      "top1_preservation_proxy": 1.0,
+      "routed_bytes_per_token": 759103488.0,
+      "routed_bytes_saved_per_token": 0.0,
+      "routed_bytes_saved_fraction": 0.0
+    }
+  },
+  "hardware_timings": "PENDING_M1",
+  "pthresh_1_equals_static": true,
+  "ablation_renorm": "preserve_norm",
+  "ablation_other_renorm_mixed": {
+    "n_tokens": 1024,
+    "mean_router_entropy_nats": 3.1479618945088763,
+    "K_avg": 2.9501953125,
+    "K_hist": {
+      "K=1": 0.3310546875,
+      "K=2": 0.2109375,
+      "K=3": 0.1171875,
+      "K=4": 0.0634765625,
+      "K=5": 0.072265625,
+      "K=6": 0.205078125
+    },
+    "retained_top6_mass_mean": 0.7205199777905,
+    "moe_out_rel_l2_mean": 0.1635152547446294,
+    "moe_out_rel_l2_p95": 0.45604031999057193,
+    "moe_out_cosine_mean": 0.9811335422786229,
+    "moe_out_cosine_min": 0.8055637579604245,
+    "routed_only_rel_l2_mean": 0.5396501616144163,
+    "routed_only_cosine_mean": 0.9216350623333165,
+    "logit_KL_proxy_mean": 0.009701736640569,
+    "logit_KL_proxy_p95": 0.03911603535218713,
+    "top1_preservation_proxy": 0.8427734375,
+    "routed_bytes_per_token": 373250592.0,
+    "routed_bytes_saved_per_token": 385852896.0,
+    "routed_bytes_saved_fraction": 0.50830078125
+  },
+  "threshold_sweep_mixed": [
+    {
+      "p_thresh": 0.3,
+      "K_avg": 3.3125,
+      "moe_out_cosine_mean": 0.9944789053336858,
+      "moe_out_rel_l2_mean": 0.07637231151135951,
+      "logit_KL_proxy_mean": 0.0021969779530625435,
+      "top1_preservation_proxy": 0.9140625,
+      "K_hist": {
+        "K=1": 0.263671875,
+        "K=2": 0.19921875,
+        "K=3": 0.119140625,
+        "K=4": 0.078125,
+        "K=5": 0.05859375,
+        "K=6": 0.28125
+      }
+    },
+    {
+      "p_thresh": 0.4,
+      "K_avg": 4.0263671875,
+      "moe_out_cosine_mean": 0.9964573461844063,
+      "moe_out_rel_l2_mean": 0.05426757835755623,
+      "logit_KL_proxy_mean": 0.001436171333073324,
+      "top1_preservation_proxy": 0.9443359375,
+      "K_hist": {
+        "K=1": 0.169921875,
+        "K=2": 0.14453125,
+        "K=3": 0.103515625,
+        "K=4": 0.0859375,
+        "K=5": 0.0634765625,
+        "K=6": 0.4326171875
+      }
+    },
+    {
+      "p_thresh": 0.5,
+      "K_avg": 4.6220703125,
+      "moe_out_cosine_mean": 0.9982335143589685,
+      "moe_out_rel_l2_mean": 0.034138477483336774,
+      "logit_KL_proxy_mean": 0.0007335473062410223,
+      "top1_preservation_proxy": 0.9580078125,
+      "K_hist": {
+        "K=1": 0.1025390625,
+        "K=2": 0.1103515625,
+        "K=3": 0.068359375,
+        "K=4": 0.07421875,
+        "K=5": 0.0703125,
+        "K=6": 0.57421875
+      }
+    },
+    {
+      "p_thresh": 0.6,
+      "K_avg": 5.0712890625,
+      "moe_out_cosine_mean": 0.9992590035988695,
+      "moe_out_rel_l2_mean": 0.019171738265973567,
+      "logit_KL_proxy_mean": 0.00031245238542960935,
+      "top1_preservation_proxy": 0.9775390625,
+      "K_hist": {
+        "K=1": 0.0625,
+        "K=2": 0.0673828125,
+        "K=3": 0.0576171875,
+        "K=4": 0.0576171875,
+        "K=5": 0.05859375,
+        "K=6": 0.6962890625
+      }
+    },
+    {
+      "p_thresh": 0.7,
+      "K_avg": 5.4345703125,
+      "moe_out_cosine_mean": 0.9997167602890502,
+      "moe_out_rel_l2_mean": 0.009541206288006726,
+      "logit_KL_proxy_mean": 0.00012815129582661195,
+      "top1_preservation_proxy": 0.98828125,
+      "K_hist": {
+        "K=1": 0.0400390625,
+        "K=2": 0.0341796875,
+        "K=3": 0.037109375,
+        "K=4": 0.0380859375,
+        "K=5": 0.041015625,
+        "K=6": 0.8095703125
+      }
+    },
+    {
+      "p_thresh": 0.8,
+      "K_avg": 5.701171875,
+      "moe_out_cosine_mean": 0.9999325229681617,
+      "moe_out_rel_l2_mean": 0.003403565162559125,
+      "logit_KL_proxy_mean": 3.242108686878677e-05,
+      "top1_preservation_proxy": 0.994140625,
+      "K_hist": {
+        "K=1": 0.021484375,
+        "K=2": 0.01171875,
+        "K=3": 0.0263671875,
+        "K=4": 0.0224609375,
+        "K=5": 0.0205078125,
+        "K=6": 0.8974609375
+      }
+    },
+    {
+      "p_thresh": 0.9,
+      "K_avg": 5.8837890625,
+      "moe_out_cosine_mean": 0.9999938301780437,
+      "moe_out_rel_l2_mean": 0.0006185299249354826,
+      "logit_KL_proxy_mean": 3.6220076350917913e-06,
+      "top1_preservation_proxy": 0.998046875,
+      "K_hist": {
+        "K=1": 0.0126953125,
+        "K=2": 0.00390625,
+        "K=3": 0.005859375,
+        "K=4": 0.005859375,
+        "K=5": 0.0078125,
+        "K=6": 0.9638671875
+      }
+    },
+    {
+      "p_thresh": 0.95,
+      "K_avg": 5.9453125,
+      "moe_out_cosine_mean": 0.999999058011219,
+      "moe_out_rel_l2_mean": 0.00016419338074428455,
+      "logit_KL_proxy_mean": 5.744471109269085e-07,
+      "top1_preservation_proxy": 0.9990234375,
+      "K_hist": {
+        "K=1": 0.0048828125,
+        "K=2": 0.001953125,
+        "K=3": 0.00390625,
+        "K=4": 0.00390625,
+        "K=5": 0.0029296875,
+        "K=6": 0.982421875
+      }
+    },
+    {
+      "p_thresh": 1.0,
+      "K_avg": 6.0,
+      "moe_out_cosine_mean": 1.0,
+      "moe_out_rel_l2_mean": 0.0,
+      "logit_KL_proxy_mean": 0.0,
+      "top1_preservation_proxy": 1.0,
+      "K_hist": {
+        "K=1": 0.0,
+        "K=2": 0.0,
+        "K=3": 0.0,
+        "K=4": 0.0,
+        "K=5": 0.0,
+        "K=6": 1.0
+      }
+    }
+  ],
+  "ema_controller": {
+    "stream": "peaked*300, mixed*300, flat*300, mixed*300",
+    "K_avg_overall": 3.049166666666667,
+    "K_avg_second_half": 3.006666666666667,
+    "K_avg_by_regime_in_stream": {
+      "peaked": 3.06,
+      "mixed": 3.033333333333333,
+      "flat": 3.07
+    },
+    "final_p_thresh": 0.3276333576882023,
+    "K_hist": {
+      "K=1": 0.23666666666666666,
+      "K=2": 0.22666666666666666,
+      "K=3": 0.22,
+      "K=4": 0.0825,
+      "K=5": 0.035833333333333335,
+      "K=6": 0.19833333333333333
+    },
+    "stationary_per_regime": {
+      "peaked": {
+        "K_avg_last_1000": 2.998,
+        "final_p_thresh": 0.5304099561055264
+      },
+      "mixed": {
+        "K_avg_last_1000": 3.023,
+        "final_p_thresh": 0.19579070687037164
+      },
+      "flat": {
+        "K_avg_last_1000": 3.002,
+        "final_p_thresh": 0.08192209169174988
+      }
+    }
+  },
+  "traffic": {
+    "DS_2K_decompressed": {
+      "context": 2048,
+      "kv_bytes": 566231040,
+      "baseline_bytes_per_token": 1945356544.0,
+      "adaptive_bytes_per_token": 1565804800.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.39021303849994915,
+      "incremental_cap": 0.24240042181503085,
+      "vs_decompressed_baseline": 0.24240042181503085
+    },
+    "DS_4K_decompressed": {
+      "context": 4096,
+      "kv_bytes": 1132462080,
+      "baseline_bytes_per_token": 2511587584.0,
+      "adaptive_bytes_per_token": 2132035840.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.30224050032570954,
+      "incremental_cap": 0.17802315368206933,
+      "vs_decompressed_baseline": 0.17802315368206933
+    },
+    "DS_2K_latent_mla": {
+      "context": 2048,
+      "kv_bytes": 63700992,
+      "baseline_bytes_per_token": 1442826496.0,
+      "adaptive_bytes_per_token": 1063274752.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.5261225033671686,
+      "incremental_cap": 0.3569648797604479,
+      "vs_decompressed_baseline": 0.829589708907148
+    },
+    "DS_4K_latent_mla": {
+      "context": 4096,
+      "kv_bytes": 127401984,
+      "baseline_bytes_per_token": 1506527488.0,
+      "adaptive_bytes_per_token": 1126975744.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.5038762943567346,
+      "incremental_cap": 0.33678785548023304,
+      "vs_decompressed_baseline": 1.2286083772180993
+    }
+  },
+  "traffic_at_measured_mixed_K_avg": {
+    "DS_2K_decompressed": {
+      "context": 2048,
+      "kv_bytes": 566231040,
+      "baseline_bytes_per_token": 1945356544.0,
+      "adaptive_bytes_per_token": 1559503648.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 373250592.0,
+      "routed_bytes_saved": 385852896.0,
+      "routed_share_of_baseline": 0.39021303849994915,
+      "incremental_cap": 0.24742032280260484,
+      "vs_decompressed_baseline": 0.24742032280260484
+    },
+    "DS_4K_decompressed": {
+      "context": 4096,
+      "kv_bytes": 1132462080,
+      "baseline_bytes_per_token": 2511587584.0,
+      "adaptive_bytes_per_token": 2125734688.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 373250592.0,
+      "routed_bytes_saved": 385852896.0,
+      "routed_share_of_baseline": 0.30224050032570954,
+      "incremental_cap": 0.18151507720045257,
+      "vs_decompressed_baseline": 0.18151507720045257
+    },
+    "DS_2K_latent_mla": {
+      "context": 2048,
+      "kv_bytes": 63700992,
+      "baseline_bytes_per_token": 1442826496.0,
+      "adaptive_bytes_per_token": 1056973600.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 373250592.0,
+      "routed_bytes_saved": 385852896.0,
+      "routed_share_of_baseline": 0.5261225033671686,
+      "incremental_cap": 0.36505443087698697,
+      "vs_decompressed_baseline": 0.8404968146791936
+    },
+    "DS_4K_latent_mla": {
+      "context": 4096,
+      "kv_bytes": 127401984,
+      "baseline_bytes_per_token": 1506527488.0,
+      "adaptive_bytes_per_token": 1120674592.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 373250592.0,
+      "routed_bytes_saved": 385852896.0,
+      "routed_share_of_baseline": 0.5038762943567346,
+      "incremental_cap": 0.3443041349865814,
+      "vs_decompressed_baseline": 1.2411390442231065
+    }
+  }
+}

@@ -1,0 +1,1 @@
+timestamp	exp_id	family	builder	bottleneck	mode	pre_registered	correctness	max_err_or_dkl	top1_or_heldout	ctx_short_tok_s	ctx_4k_median_tok_s	ctx_4k_mean_tok_s	ctx_4k_cv_pct	delta_vs_baseline	build_min	run_min	verdict	routed_to	repro_cmd	notes

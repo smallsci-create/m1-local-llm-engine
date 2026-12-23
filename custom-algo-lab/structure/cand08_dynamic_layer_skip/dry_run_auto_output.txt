@@ -1,0 +1,275 @@
+{
+  "candidate": "#8 Dynamic Layer Skipping",
+  "origin": "CUSTOM",
+  "mechanism_novel": "YES",
+  "hardware_timings": "PENDING_M1",
+  "analytical_bytes": {
+    "DS_decompressed_kv@2048": {
+      "baseline_bytes_per_token": 1945356544.0,
+      "static_skip_layers": 7,
+      "static_skip_bytes_saved": 474005504.0,
+      "static_skip_byte_share_saved": 0.24365996324013703,
+      "static_skip_decode_cap_byte_bound": 0.32215663775247005,
+      "modes_static": {
+        "kv_omit": {
+          "bytes_per_token": 1471351040.0,
+          "byte_share_saved": 0.24365996324013703,
+          "decode_cap_byte_bound": 0.32215663775247005
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1484253440.0,
+          "byte_share_saved": 0.23702755436897432,
+          "decode_cap_byte_bound": 0.310663321757233
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1471351040.0,
+          "byte_share_saved": 0.24365996324013703,
+          "decode_cap_byte_bound": 0.32215663775247005
+        }
+      },
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_skip": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "modes_dynamic_surrogate_pattern": {
+        "kv_omit": {
+          "bytes_per_token": 1402278075.7901313,
+          "byte_share_saved": 0.27916654655665457,
+          "decode_cap_byte_bound": 0.3872830058359604
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1499680632.4224,
+          "byte_share_saved": 0.22909728962137235,
+          "decode_cap_byte_bound": 0.29718054760613244
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1487209909.8624,
+          "byte_share_saved": 0.23550779704144556,
+          "decode_cap_byte_bound": 0.30805781423281986
+        }
+      }
+    },
+    "DS_decompressed_kv@4096": {
+      "baseline_bytes_per_token": 2511587584.0,
+      "static_skip_layers": 7,
+      "static_skip_bytes_saved": 620806144.0,
+      "static_skip_byte_share_saved": 0.24717678489686307,
+      "static_skip_decode_cap_byte_bound": 0.3283331065487929,
+      "modes_static": {
+        "kv_omit": {
+          "bytes_per_token": 1890781440.0,
+          "byte_share_saved": 0.24717678489686307,
+          "decode_cap_byte_bound": 0.3283331065487929
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1903683840.0,
+          "byte_share_saved": 0.2420396357557404,
+          "decode_cap_byte_bound": 0.3193302013847006
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1890781440.0,
+          "byte_share_saved": 0.24717678489686307,
+          "decode_cap_byte_bound": 0.3283331065487929
+        }
+      },
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_skip": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "modes_dynamic_surrogate_pattern": {
+        "kv_omit": {
+          "bytes_per_token": 1741688171.7018626,
+          "byte_share_saved": 0.3065389466020459,
+          "decode_cap_byte_bound": 0.4420420513884771
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1924022562.4064002,
+          "byte_share_saved": 0.23394168108516966,
+          "decode_cap_byte_bound": 0.3053836441807234
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1911551839.8464003,
+          "byte_share_saved": 0.23890695589359934,
+          "decode_cap_byte_bound": 0.3138998020591557
+        }
+      }
+    },
+    "DS_latent_kv_cand9@2048": {
+      "baseline_bytes_per_token": 1442826496.0,
+      "static_skip_layers": 7,
+      "static_skip_bytes_saved": 343719936.0,
+      "static_skip_byte_share_saved": 0.23822679785331582,
+      "static_skip_decode_cap_byte_bound": 0.31272667137934285,
+      "modes_static": {
+        "kv_omit": {
+          "bytes_per_token": 1099106560.0,
+          "byte_share_saved": 0.23822679785331582,
+          "decode_cap_byte_bound": 0.31272667137934285
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1103751424.0,
+          "byte_share_saved": 0.235007516801244,
+          "decode_cap_byte_bound": 0.307202386902651
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1099106560.0,
+          "byte_share_saved": 0.23822679785331582,
+          "decode_cap_byte_bound": 0.31272667137934285
+        }
+      },
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_skip": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "modes_dynamic_surrogate_pattern": {
+        "kv_omit": {
+          "bytes_per_token": 1101051615.66847,
+          "byte_share_saved": 0.2368787108353256,
+          "decode_cap_byte_bound": 0.31040768249909156
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1115095907.1232002,
+          "byte_share_saved": 0.22714483673912225,
+          "decode_cap_byte_bound": 0.29390349904727153
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1110606447.0016,
+          "byte_share_saved": 0.23025640984513773,
+          "decode_cap_byte_bound": 0.2991339100320578
+        }
+      }
+    },
+    "DS_latent_kv_cand9@4096": {
+      "baseline_bytes_per_token": 1506527488.0,
+      "static_skip_layers": 7,
+      "static_skip_bytes_saved": 360235008.0,
+      "static_skip_byte_share_saved": 0.23911612026291817,
+      "static_skip_decode_cap_byte_bound": 0.3142609886091201,
+      "modes_static": {
+        "kv_omit": {
+          "bytes_per_token": 1146292480.0,
+          "byte_share_saved": 0.23911612026291817,
+          "decode_cap_byte_bound": 0.3142609886091201
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1150937344.0,
+          "byte_share_saved": 0.23603296111912694,
+          "decode_cap_byte_bound": 0.30895699566422263
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1146292480.0,
+          "byte_share_saved": 0.23911612026291817,
+          "decode_cap_byte_bound": 0.3142609886091201
+        }
+      },
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_skip": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "modes_dynamic_surrogate_pattern": {
+        "kv_omit": {
+          "bytes_per_token": 1139235251.4585395,
+          "byte_share_saved": 0.24380055423287472,
+          "decode_cap_byte_bound": 0.322402450302713
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 1162834374.2464,
+          "byte_share_saved": 0.2281359726199698,
+          "decode_cap_byte_bound": 0.29556497586024455
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 1158344914.1248002,
+          "byte_share_saved": 0.23111597806783582,
+          "decode_cap_byte_bound": 0.30058626720718395
+        }
+      }
+    },
+    "Qwen3_8B@2048": {
+      "baseline_bytes_per_token": 4559663360.0,
+      "static_skip_layers": 9,
+      "static_skip_bytes_saved": 1052246016.0,
+      "static_skip_byte_share_saved": 0.23077274195961694,
+      "static_skip_decode_cap_byte_bound": 0.30000593393883834,
+      "modes_static": {
+        "kv_omit": {
+          "bytes_per_token": 3507417344.0,
+          "byte_share_saved": 0.23077274195961694,
+          "decode_cap_byte_bound": 0.30000593393883834
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 3549884672.0,
+          "byte_share_saved": 0.22145904385362344,
+          "decode_cap_byte_bound": 0.2844539418321701
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 3507417344.0,
+          "byte_share_saved": 0.23077274195961694,
+          "decode_cap_byte_bound": 0.30000593393883834
+        }
+      },
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_skip": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "modes_dynamic_surrogate_pattern": {
+        "kv_omit": {
+          "bytes_per_token": 3460638016.6420884,
+          "byte_share_saved": 0.24103212377457436,
+          "decode_cap_byte_bound": 0.31757882161403095
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 3549548079.1039996,
+          "byte_share_saved": 0.22153286353490806,
+          "decode_cap_byte_bound": 0.2845757427100355
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 3507066595.3279996,
+          "byte_share_saved": 0.23084966620693692,
+          "decode_cap_byte_bound": 0.30013595010549143
+        }
+      }
+    },
+    "Qwen3_8B@4096": {
+      "baseline_bytes_per_token": 4861653248.0,
+      "static_skip_layers": 9,
+      "static_skip_bytes_saved": 1127743488.0,
+      "static_skip_byte_share_saved": 0.231967075904464,
+      "static_skip_decode_cap_byte_bound": 0.30202751552303186,
+      "modes_static": {
+        "kv_omit": {
+          "bytes_per_token": 3733909760.0,
+          "byte_share_saved": 0.231967075904464,
+          "decode_cap_byte_bound": 0.30202751552303186
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 3776377088.0,
+          "byte_share_saved": 0.22323191405032103,
+          "decode_cap_byte_bound": 0.2873855377018959
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 3733909760.0,
+          "byte_share_saved": 0.231967075904464,
+          "decode_cap_byte_bound": 0.30202751552303186
+        }
+      },
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_skip": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "modes_dynamic_surrogate_pattern": {
+        "kv_omit": {
+          "bytes_per_token": 3640676688.1321774,
+          "byte_share_saved": 0.2511443119416448,
+          "decode_cap_byte_bound": 0.3353707742980703
+        },
+        "kv_lightweight_proj": {
+          "bytes_per_token": 3776015329.2799993,
+          "byte_share_saved": 0.22330632468833794,
+          "decode_cap_byte_bound": 0.2875088748453274
+        },
+        "kv_stale_copy": {
+          "bytes_per_token": 3733533845.503999,
+          "byte_share_saved": 0.232044398263099,
+          "decode_cap_byte_bound": 0.30215861143310807
+        }
+      }
+    }
+  },
+  "status": "PENDING_M1",
+  "reason": "host is Linux (x86_64), not macOS Apple Silicon",
+  "note": "Analytical byte deltas only. decode_cap_byte_bound = baseline_bytes / new_bytes - 1 at unchanged bandwidth; it is a ceiling, not a measured speedup."
+}

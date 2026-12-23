@@ -1,0 +1,54 @@
+{
+ "access": "DO NOT READ: AL-2 / AL-3 FORBIDDEN",
+ "files": {
+  "README.md": "4782f39f2ce21d84fc5f2af3384a48152d83b3e0ecc24e8d28d4aba3d6c9dd72",
+  "eval_heldout.py": "f9b6fbc249a1c246dbc41c1c766412c72526c16120935c23cf89740eeea8d190",
+  "generate_adversarial_traces.py": "adea85046be804c0634b0b78fc28c9f42fb4cc52fd1a2e2a3bfa4faeaa4a8c13",
+  "heldout_prompts.jsonl": "9033ce896919ef2b85abeccb2433ea605606506eba518929aeb8a5b14f972728",
+  "heldout_shapes.json": "2b15bfd01e7fa51a5274fa79c5db1a93b7a49c2d4abbe2b3d61c9df81610a54d",
+  "kv_coherence_needle_probe.jsonl": "3b84edcb45b42592c2cedbf44c46c132a55f6d8c6f6c8ffc98743b5b9413d500",
+  "moe_routing_worstcase.json": "68109e40276ba09af1a5f835446713d6ed4e8fba037965793960e624d60c84ef",
+  "seal_heldout.py": "8f9d8a4a95e7777a88711eae3473cf0d62351d837190378cfb185d83ef71ba60"
+ },
+ "manifest_file": "MANIFEST.sha256",
+ "manifest_sha256": "91dd3a8689a59f98f2727676e41c84c0cec5dfbf261d2ae3871d32a839afea28",
+ "phase": "PRE-A2 original seal preserved; AL-4 amendment adding the independent KV-coherence needle probe",
+ "policy": "Any change to a listed file, or any added/removed file, after this timestamp is tampering or post-A2 modification and invalidates A5 results until AL-4 re-seals with a written justification.",
+ "reseal": {
+  "added_since_original_seal": [
+   "kv_coherence_needle_probe.jsonl"
+  ],
+  "changed_since_original_seal": [
+   "README.md",
+   "eval_heldout.py",
+   "generate_adversarial_traces.py",
+   "seal_heldout.py"
+  ],
+  "original_pre_a2_seal": {
+   "files": {
+    "README.md": "8819550a0e1caae592a4979d47628abd9c7b9e2af3fea6a2c525a6c8caa3f44b",
+    "eval_heldout.py": "b9c9e5d2906e1b03f438f5297fb51a202f99c7e5460c7206a2b9a26461eca9f7",
+    "generate_adversarial_traces.py": "3fd5a1f87fee8cc94e1267d92cab3a00386230d8e3fe033a846453c498d5bea6",
+    "heldout_prompts.jsonl": "9033ce896919ef2b85abeccb2433ea605606506eba518929aeb8a5b14f972728",
+    "heldout_shapes.json": "2b15bfd01e7fa51a5274fa79c5db1a93b7a49c2d4abbe2b3d61c9df81610a54d",
+    "moe_routing_worstcase.json": "68109e40276ba09af1a5f835446713d6ed4e8fba037965793960e624d60c84ef",
+    "seal_heldout.py": "fb6fb671e9924bbd333e901e08d5527804f4cf68c04f7f05cd015e5b182ac40d"
+   },
+   "manifest_sha256": "b27eb2695425e1c2fe7e2fe8f5f0efa81627d5096f56821bfb896220e2f0a138",
+   "sealed_at_local_human": "2026-12-23 02:00:51 PM EST (America/Detroit)",
+   "sealed_at_utc": "2026-12-23T19:00:51Z"
+  },
+  "reason": "AL-4 amendment: added independent kv_coherence_needle_probe.jsonl (22 probes) for #8 Dynamic Layer Skipping, plus evaluator/README updates; original pre-A2 data files unchanged",
+  "resealed_by": "AL-4 Adversarial Evaluator",
+  "unchanged_since_original_seal": [
+   "heldout_prompts.jsonl",
+   "heldout_shapes.json",
+   "moe_routing_worstcase.json"
+  ]
+ },
+ "sealed_at_local": "2026-12-23T14:35:02-05:00",
+ "sealed_at_local_human": "2026-12-23 02:35:02 PM EST (America/Detroit)",
+ "sealed_at_utc": "2026-12-23T19:35:02Z",
+ "sealed_by": "AL-4 Adversarial Evaluator",
+ "suite": "wave5-heldout-adversarial"
+}

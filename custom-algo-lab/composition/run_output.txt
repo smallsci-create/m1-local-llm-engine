@@ -1,0 +1,58 @@
+======================================================================================================================
+Wave 5 A4 Composition-Interference Matrix (CPU numerical surrogates; hardware timings PENDING_M1)
+======================================================================================================================
+P1 a_full_ternary_incl_kv_b             cos=0.3383 relL2=0.9327 D_KL=0.4566 top1=0.0547
+P1 a2_ternary_kv_b_only                 cos=0.6913 relL2=0.7365 D_KL=0.1845 top1=0.2305
+P1 b_hybrid_kv_b_q4_rest_ternary        cos=0.4370 relL2=0.9027 D_KL=0.4481 top1=0.0495
+P1 c_hybrid_kv_b_fp16_rest_ternary      cos=0.4345 relL2=0.9029 D_KL=0.4491 top1=0.0521
+P1 verdicts: full ternary incl kv_b = Interferes; ternary kv_b only = Interferes; hybrid kv_b Q4 = Additive
+P2 static_7_layers            kv_omit_rope_absolute                      cos=0.6710 relL2=0.8109 D_KL=0.3185 top1=0.1250 needle=n/a rope_err=0
+P2 static_7_layers            kv_omit_rope_slot_BUG                      cos=0.6710 relL2=0.8109 D_KL=0.3185 top1=0.1250 needle=n/a rope_err=48
+P2 static_7_layers            kv_lightweight_proj_rope_absolute          cos=0.6710 relL2=0.8109 D_KL=0.3185 top1=0.1250 needle=n/a rope_err=0
+P2 static_7_layers            kv_lightweight_proj_rope_slot              cos=0.6710 relL2=0.8109 D_KL=0.3185 top1=0.1250 needle=n/a rope_err=0
+P2 static_7_layers            rope_slot_vs_absolute__kv_omit             slot-vs-absolute: cos=1.0000 relL2=0.0000 D_KL=0.0000 top1=1.0000 attn_relL2=0.0000
+P2 static_7_layers            rope_slot_vs_absolute__kv_lightweight_proj slot-vs-absolute: cos=1.0000 relL2=0.0000 D_KL=0.0000 top1=1.0000 attn_relL2=0.0000
+P2 dynamic_7_of_27_per_token  kv_omit_rope_absolute                      cos=0.7271 relL2=0.7397 D_KL=0.2672 top1=0.1641 needle=0.0000 rope_err=0
+P2 dynamic_7_of_27_per_token  kv_omit_rope_slot_BUG                      cos=0.7230 relL2=0.7452 D_KL=0.2706 top1=0.1719 needle=0.0000 rope_err=20
+P2 dynamic_7_of_27_per_token  kv_lightweight_proj_rope_absolute          cos=0.7281 relL2=0.7384 D_KL=0.2661 top1=0.1641 needle=1.0172 rope_err=0
+P2 dynamic_7_of_27_per_token  kv_lightweight_proj_rope_slot              cos=0.7281 relL2=0.7384 D_KL=0.2661 top1=0.1641 needle=1.0172 rope_err=0
+P2 dynamic_7_of_27_per_token  rope_slot_vs_absolute__kv_omit             slot-vs-absolute: cos=0.9859 relL2=0.1678 D_KL=0.0138 top1=0.7500 attn_relL2=0.4215
+P2 dynamic_7_of_27_per_token  rope_slot_vs_absolute__kv_lightweight_proj slot-vs-absolute: cos=1.0000 relL2=0.0000 D_KL=0.0000 top1=1.0000 attn_relL2=0.0000
+P2 verdicts: lightweight = Synergistic; kv_omit = Interferes
+P3 baseline_Q4_static_top6              cos=1.0000 relL2=0.0000 D_KL=0.0000 top1=1.0000
+P3 #5_adaptive_Q4                       cos=0.9968 relL2=0.0808 D_KL=0.0013 top1=0.9375
+P3 #1_ternary_static_top6               cos=0.6808 relL2=0.8384 D_KL=0.1388 top1=0.3307
+P3 #5+#1_shared_ternary                 cos=0.6785 relL2=0.8396 D_KL=0.1392 top1=0.3307
+P3 #5+#1_shared_Q4                      cos=0.9686 relL2=0.2635 D_KL=0.0136 top1=0.7812
+P3 baseline_Q4_vs_FP32_static_top6      cos=0.9877 relL2=0.1583 D_KL=0.0048 top1=0.8385
+P3 interaction: {"rel_l2_ratio_combined_over_sum": 0.91341, "rel_l2_ratio_combined_over_quadrature": 0.99679, "rel_l2_ratio_sharedQ4_over_sum": 0.28668, "D_KL_combined": 0.1392, "D_KL_sum_singles": 0.1401, "D_KL_ratio_combined_over_sum": 0.9936, "routed_only_rel_l2_combined": 0.85091, "full_moe_rel_l2_combined": 0.83958, "shared_cushion_factor_routed_over_full": 1.01349, "shared_cushion_factor_shared_Q4": 3.2292, "shared_output_share_of_norm": 0.95083}
+P3 verdict: Additive
+P4 a_static6_naive              union=16.615 retain=1.000 mass=1.000 cos=1.0000 D_KL=0.0000 top1=1.0000 alpha_vs_static6=1.0000
+P4 b_static6_moespec_C9         union=9.000 retain=0.646 mass=0.771 cos=0.9961 D_KL=0.0015 top1=0.9349 alpha_vs_static6=0.9236
+P4 c_adaptive_naive             union=9.182 retain=1.000 mass=1.000 cos=0.9966 D_KL=0.0013 top1=0.9336 alpha_vs_static6=0.8785
+P4 d1_adaptive_moespec_C9       union=8.318 retain=0.937 mass=0.963 cos=0.9963 D_KL=0.0014 top1=0.9297 alpha_vs_static6=0.8819
+P4 d2_adaptive_moespec_Cdyn     union=4.641 retain=0.593 mass=0.671 cos=0.9880 D_KL=0.0046 top1=0.8724 alpha_vs_static6=0.8281
+P4 verdict: Interferes
+-- stacks 2K
+   baseline_decompressed                         1,945,356,544 B/tok  cap    +0.00%  PENDING_M1
+   #9                                            1,442,826,496 B/tok  cap   +34.83%  PENDING_M1
+   #9+#1 (kv_b ternary)                            670,596,554 B/tok  cap  +190.09%  PENDING_M1
+   #9+#1 (kv_b Q4)                                 690,132,940 B/tok  cap  +181.88%  PENDING_M1
+   #9+#8 lightweight                             1,103,751,424 B/tok  cap   +76.25%  PENDING_M1
+   #9+#5                                         1,063,274,752 B/tok  cap   +82.96%  PENDING_M1
+   #9+#1(kv_b Q4)+#5                               543,389,801 B/tok  cap  +258.00%  PENDING_M1
+   #9+#1(kv_b Q4)+#8 lightweight                   543,527,453 B/tok  cap  +257.91%  PENDING_M1
+   #9+#1(kv_b Q4)+#5+#8 lightweight                436,292,082 B/tok  cap  +345.88%  PENDING_M1
+   #9+#1(kv_b ternary)+#5+#8 lightweight           421,820,685 B/tok  cap  +361.18%  PENDING_M1
+-- stacks 4K
+   baseline_decompressed                         2,511,587,584 B/tok  cap    +0.00%  PENDING_M1
+   #9                                            1,506,527,488 B/tok  cap   +66.71%  PENDING_M1
+   #9+#1 (kv_b ternary)                            734,297,546 B/tok  cap  +242.04%  PENDING_M1
+   #9+#1 (kv_b Q4)                                 753,833,932 B/tok  cap  +233.18%  PENDING_M1
+   #9+#8 lightweight                             1,150,937,344 B/tok  cap  +118.22%  PENDING_M1
+   #9+#5                                         1,126,975,744 B/tok  cap  +122.86%  PENDING_M1
+   #9+#1(kv_b Q4)+#5                               607,090,793 B/tok  cap  +313.71%  PENDING_M1
+   #9+#1(kv_b Q4)+#8 lightweight                   590,713,373 B/tok  cap  +325.18%  PENDING_M1
+   #9+#1(kv_b Q4)+#5+#8 lightweight                483,478,002 B/tok  cap  +419.48%  PENDING_M1
+   #9+#1(kv_b ternary)+#5+#8 lightweight           469,006,605 B/tok  cap  +435.51%  PENDING_M1
+CPU runtime 44.5 s; hardware timings PENDING_M1

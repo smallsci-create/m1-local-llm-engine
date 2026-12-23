@@ -1,0 +1,14 @@
+== CPU correctness & byte-accounting suite
+SUMMARY max_abs(FP32 shapes)=3.927e-06 max_rel(FP32 shapes)=5.503e-04 | max_abs(FP16 x)=3.883e-06 max_rel(FP16 x)=2.340e-04 | naive-vs-dense max_abs=2.641e-07
+RESULT pass=86 fail=0
+cpu tests: PASS
+== MSL syntax check (clang++ -fsyntax-only, Builder A msl_shim.h + local float4/uint3 extension)
+sparse_2to4_q4_gemv.metal: PASS (0 warnings)
+== threadgroup memory budget (<= 32768 B on Apple7)
+gemv_f16 threadgroup memory = 16384 B; gemm_mb4_f16 threadgroup memory = 16384 B; limit = 32768 B
+tg memory budget: PASS
+== forbidden-feature scan (no M3+/M5-only constructs)
+feature scan: PASS
+== Objective-C++ syntax check (clang++ -fsyntax-only, Builder A Foundation/Metal stubs)
+run_m1_bench.mm: PASS (0 warnings)
+STATIC_CHECK_OVERALL: PASS

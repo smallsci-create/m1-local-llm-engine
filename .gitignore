@@ -1,0 +1,41 @@
+# --- Model weights / large model files ---
+/models/
+models/
+*.gguf
+*.safetensors
+
+# --- Third-party cloned upstream repos (Wave 4 scouts) and scratch files ---
+listening-post-src/
+mke4_*
+
+# --- Python caches and virtualenvs ---
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+.venv_*/
+venv/
+
+# --- Compiled objects, libraries, Metal intermediates ---
+*.o
+*.a
+*.so
+*.dylib
+*.out
+*.air
+*.metallib
+
+# --- Compiled engine / instrumentation binaries ---
+engine/cpu_ref_test
+engine/model_runner
+engine/engine_host
+m1_instrumentation/m1_bandwidth_probe
+
+# --- CI scratch output ---
+ci_logs/
+ci_build/
+ci_artifact*/
+.venv_ci/
+
+# --- OS / editor noise ---
+.DS_Store

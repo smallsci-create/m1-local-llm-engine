@@ -1,0 +1,73 @@
+{
+  "provenance": {
+    "candidate": 5,
+    "name": "Adaptive Top-K MoE (per-token cumulative-probability-mass routing)",
+    "origin": "CUSTOM",
+    "mechanism_novel": "NO",
+    "hardware_timings": "PENDING_M1",
+    "scope": "single-token batch-1 decode; NOT MoE-Spec verification-time budgeting (EXP-005)"
+  },
+  "host": {
+    "system": "Linux",
+    "machine": "x86_64"
+  },
+  "model": "mlx-community/DeepSeek-V2-Lite-Chat-4bit-mlx @ a33a8ad64477b9ca7a65b6dc1d8c06c997f87216",
+  "pinned_mlx_lm": "0.32.2",
+  "k_avg_assumed": 3.0,
+  "expert_bytes_each": 4866048.0,
+  "routed_bytes_static_top6": 759103488.0,
+  "routed_bytes_adaptive": 379551744.0,
+  "traffic": {
+    "DS_2K_decompressed": {
+      "context": 2048,
+      "kv_bytes": 566231040,
+      "baseline_bytes_per_token": 1945356544.0,
+      "adaptive_bytes_per_token": 1565804800.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.39021303849994915,
+      "incremental_cap": 0.24240042181503085,
+      "vs_decompressed_baseline": 0.24240042181503085
+    },
+    "DS_4K_decompressed": {
+      "context": 4096,
+      "kv_bytes": 1132462080,
+      "baseline_bytes_per_token": 2511587584.0,
+      "adaptive_bytes_per_token": 2132035840.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.30224050032570954,
+      "incremental_cap": 0.17802315368206933,
+      "vs_decompressed_baseline": 0.17802315368206933
+    },
+    "DS_2K_latent_mla": {
+      "context": 2048,
+      "kv_bytes": 63700992,
+      "baseline_bytes_per_token": 1442826496.0,
+      "adaptive_bytes_per_token": 1063274752.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.5261225033671686,
+      "incremental_cap": 0.3569648797604479,
+      "vs_decompressed_baseline": 0.829589708907148
+    },
+    "DS_4K_latent_mla": {
+      "context": 4096,
+      "kv_bytes": 127401984,
+      "baseline_bytes_per_token": 1506527488.0,
+      "adaptive_bytes_per_token": 1126975744.0,
+      "routed_bytes_static": 759103488.0,
+      "routed_bytes_adaptive": 379551744.0,
+      "routed_bytes_saved": 379551744.0,
+      "routed_share_of_baseline": 0.5038762943567346,
+      "incremental_cap": 0.33678785548023304,
+      "vs_decompressed_baseline": 1.2286083772180993
+    }
+  },
+  "status": "PENDING_M1",
+  "decode_tok_s": "PENDING_M1",
+  "note": "No M1 measurement was run here. Byte caps are analytical bounds at unchanged achieved bandwidth, not measured speedups."
+}

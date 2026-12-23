@@ -1,0 +1,100 @@
+{
+  "status": "PENDING_M1",
+  "reason": "--dry-run requested",
+  "platform": "Linux-6.12.115+-x86_64-with-glibc2.41",
+  "machine": "x86_64",
+  "provenance": {
+    "candidate": "#9 Absorbed Latent MLA KV Cache",
+    "origin": "CUSTOM",
+    "origin_note": "custom NumPy reference and custom MLX cache/attention patch; MLA matrix absorption algebra is from DeepSeek-V2 (arXiv:2405.04434)",
+    "mechanism_novel": "NO",
+    "hardware_timings": "PENDING_M1"
+  },
+  "analytical": {
+    "ctx_2048": {
+      "kv_bytes_decompressed": 566231040,
+      "kv_bytes_latent": 63700992,
+      "kv_bytes_saved": 502530048,
+      "kv_bytes_per_context_token_decompressed": 276480,
+      "kv_bytes_per_context_token_latent": 31104,
+      "kv_ratio": 8.88888888888889,
+      "bytes_per_token_baseline": 1945356544,
+      "bytes_per_token_absorbed": 1442826496,
+      "kv_share_baseline_pct": 29.1068,
+      "decode_speedup_cap_pct_byte_bound": 34.8296,
+      "ceiling_tok_s_baseline_at_68_25_GBps": 35.0835,
+      "ceiling_tok_s_absorbed_at_68_25_GBps": 47.303,
+      "ceiling_note": "analytical bandwidth ceilings, NOT measurements",
+      "absorbed_attention_flops": 2038431744,
+      "absorbed_kv_loop_AI_flops_per_byte": 30.2222,
+      "m1_fp16_ridge_flops_per_byte": 76.1905,
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_absorbed": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "measured_peak_memory": "PENDING_M1",
+      "parity_max_abs_err_logits": "PENDING_M1"
+    },
+    "ctx_4096": {
+      "kv_bytes_decompressed": 1132462080,
+      "kv_bytes_latent": 127401984,
+      "kv_bytes_saved": 1005060096,
+      "kv_bytes_per_context_token_decompressed": 276480,
+      "kv_bytes_per_context_token_latent": 31104,
+      "kv_ratio": 8.88888888888889,
+      "bytes_per_token_baseline": 2511587584,
+      "bytes_per_token_absorbed": 1506527488,
+      "kv_share_baseline_pct": 45.0895,
+      "decode_speedup_cap_pct_byte_bound": 66.7137,
+      "ceiling_tok_s_baseline_at_68_25_GBps": 27.174,
+      "ceiling_tok_s_absorbed_at_68_25_GBps": 45.3029,
+      "ceiling_note": "analytical bandwidth ceilings, NOT measurements",
+      "absorbed_attention_flops": 3963617280,
+      "absorbed_kv_loop_AI_flops_per_byte": 30.2222,
+      "m1_fp16_ridge_flops_per_byte": 76.1905,
+      "measured_decode_tok_s_baseline": "PENDING_M1",
+      "measured_decode_tok_s_absorbed": "PENDING_M1",
+      "measured_speedup": "PENDING_M1",
+      "measured_peak_memory": "PENDING_M1",
+      "parity_max_abs_err_logits": "PENDING_M1"
+    }
+  },
+  "m1_protocol": {
+    "contexts": [
+      2048,
+      4096
+    ],
+    "decode_tokens_min": 256,
+    "runs_required_for_promotion": ">= 20 runs across >= 2 calendar days, CoV < 5% (portfolio.md A5 rules)",
+    "parity": "max_abs_err of decode logits and greedy token agreement, baseline vs absorbed"
+  }
+}
+
+quantity                                                          N=2048              N=4096
+KV elems/layer/token decompressed                                  5,120               5,120
+KV elems/layer/token latent                                          576                 576
+KV ratio                                                        8.888889            8.888889
+KV bytes/context token decompressed                              276,480             276,480
+KV bytes/context token latent                                     31,104              31,104
+KV bytes decompressed                                        566,231,040       1,132,462,080
+KV bytes latent                                               63,700,992         127,401,984
+KV bytes saved                                               502,530,048       1,005,060,096
+bytes/token baseline (decompressed)                        1,945,356,544       2,511,587,584
+bytes/token absorbed                                       1,442,826,496       1,506,527,488
+KV share of baseline %                                           29.1068             45.0895
+latent KV share of absorbed total %                               4.4150              8.4567
+decode speedup cap % (byte bound)                                34.8296             66.7137
+ceiling tok/s baseline @68.25GB/s                                35.0835             27.1740
+ceiling tok/s absorbed @68.25GB/s                                47.3030             45.3029
+FLOPs decompressed attention                                 679,477,248       1,245,708,288
+FLOPs absorbed attention                                   2,038,431,744       3,963,617,280
+FLOPs ratio absorbed/decompressed                                 3.0000              3.1818
+AI absorbed KV-loop FLOPs/byte                                   30.2222             30.2222
+AI absorbed incl absorption (KV bytes)                           32.0000             31.1111
+AI absorbed incl absorption + kv_b                               21.3333             24.8889
+M1 FP16 ridge FLOPs/byte                                         76.1905             76.1905
+M1 FP32 ridge FLOPs/byte                                         38.0952             38.0952
+absorbed FP32 compute LB ms                                      0.78401             1.52447
+latent KV memory LB ms                                           0.93335             1.86670
+hardware tok/s: PENDING_M1
+
+status: PENDING_M1 - no hardware timing was measured or estimated.

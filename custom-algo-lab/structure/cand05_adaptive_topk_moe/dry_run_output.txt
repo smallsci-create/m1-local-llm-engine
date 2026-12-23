@@ -1,0 +1,13 @@
+==============================================================================
+Candidate #5 Adaptive Top-K MoE - M1 MLX runner (dry run)
+origin=CUSTOM mechanism_novel=NO hardware_timings=PENDING_M1
+host: Linux x86_64 | model: mlx-community/DeepSeek-V2-Lite-Chat-4bit-mlx
+assumed K_avg = 3.0
+routed-expert bytes/token: static top-6 = 759,103,488 B, adaptive = 379,551,744 B, saved = 379,551,744 B
+      DS_2K_decompressed: base 1.945357 GB/tok -> adaptive 1.565805 GB/tok | routed share 39.02% | incremental cap +24.24% | vs decompressed baseline +24.24%
+      DS_4K_decompressed: base 2.511588 GB/tok -> adaptive 2.132036 GB/tok | routed share 30.22% | incremental cap +17.80% | vs decompressed baseline +17.80%
+        DS_2K_latent_mla: base 1.442826 GB/tok -> adaptive 1.063275 GB/tok | routed share 52.61% | incremental cap +35.70% | vs decompressed baseline +82.96%
+        DS_4K_latent_mla: base 1.506527 GB/tok -> adaptive 1.126976 GB/tok | routed share 50.39% | incremental cap +33.68% | vs decompressed baseline +122.86%
+status: "PENDING_M1"
+decode tok/s: PENDING_M1
+==============================================================================

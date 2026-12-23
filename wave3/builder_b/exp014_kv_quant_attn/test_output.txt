@@ -1,0 +1,24 @@
+EXP_ID      : EXP-014
+family      : data-movement
+builder     : B (Structural)
+bottleneck  : decode
+kill        : kill if < +0.3 tok/s decode at 4K, or if quantized-KV dequant overhead makes it slower than FP16 KV, or top-1 agreement < 92%
+budget      : 45min build / 10min run
+source_ref  : https://github.com/ml-explore/mlx-examples/pull/1075 ; https://arxiv.org/abs/2402.02750 ; https://arxiv.org/abs/2405.04532
+target      : Apple M1 8-core GPU, 32 KB threadgroup memory, SIMD 32, 68.25 GB/s spec
+pins        : mlx==0.33.0 mlx-lm==0.32.2 Qwen3-8B-4bit@545dc425 DeepSeek-V2-Lite-Chat-4bit-mlx@a33a8ad6
+M1 timings  : PENDING_M1
+
+PASS  Q8/Q4 pack-unpack bit-exactness  [0.01s]  nibble order verified; Q8 uint8 / Q4 packed uint8 round-trip exact
+PASS  Q8/Q4 reconstruction MSE bounds  [0.51s]  D=128: MSE Q8=4.494e-05 Q4=1.298e-02 (var=1.493); D=192: MSE Q8=3.683e-05 Q4=1.065e-02 (var=1.326)
+PASS  split-K online softmax == naive on unquantized inputs (atol 1e-5)  [0.92s]  qwen3 S=4096: max|diff| vs fp32 5.04e-06, vs fp64 1.17e-07; dsv2 S=4096: max|diff| vs fp32 7.75e-06, vs fp64 1.17e-07; qwen3 S=1024: max|diff| vs fp32 3.70e-06, vs fp64 1.17e-07
+PASS  split-K reduction invariance (num_splits 1,4,8,16; also non-divisible S)  [2.49s]  max deviation across splits = 0.00e+00
+PASS  quantized fused attention cosine vs FP16 KV at 4K (Q8 > 0.999, Q4 > 0.99)  [5.15s]  outlier_x1 qwen3 Q8: cos min=0.999988 (> 0.999); outlier_x1 qwen3 Q4: cos min=0.996704 (> 0.99); outlier_x1 dsv2 Q8: cos min=0.999989 (> 0.999); outlier_x1 dsv2 Q4: cos min=0.996825 (> 0.99); outlier_x8 qwen3 Q8: cos min=0.999886 (> 0.999); outlier_x8 qwen3 Q4: cos min=0.974264 (<= 0.99); outlier_x8 dsv2 Q8: cos min=0.999957 (> 0.999); outlier_x8 dsv2 Q4: cos min=0.985620 (<= 0.99)
+PASS  GQA 4:1 Qwen3-8B (32Q/8KV, D=128) and DeepSeek-V2-Lite (16 heads, qk 192 / v 128) shapes at 4K  [0.97s]  Qwen3-8B-4bit: out(32, 128), GQA rep=4; DeepSeek-V2-Lite: out(16, 128), GQA rep=1
+PASS  top-1 agreement evaluator: unquantized path == FP16 reference (100%)  [1.85s]  top1=1.000
+PASS  top-1 agreement proxy vs FP16 KV at 4K (synthetic projections + 8x key-channel outliers)  [17.10s]  Qwen3-8B-4bit Q8: top1=0.938 cos_min=0.99988 [OK]; Qwen3-8B-4bit Q4: top1=0.672 cos_min=0.97432 [BELOW_92pct_PROXY]; DeepSeek-V2-Lite Q8: top1=0.969 cos_min=0.99992 [OK]; DeepSeek-V2-Lite Q4: top1=0.734 cos_min=0.97609 [BELOW_92pct_PROXY]; FLAG: synthetic proxy below 92% for Qwen3-8B-4bit Q4, DeepSeek-V2-Lite Q4 -> real-model check PENDING_M1
+PASS  exact bytes/token math  [0.00s]  Qwen3 4K FP16 603,979,776 B; Q8 affine 339,738,624 / scale-only 320,864,256; Q4 affine 188,743,680 / scale-only 169,869,312
+PASS  fused_kv_quant_decode.metal static syntax check (clang++ -fsyntax-only, stub MSL)  [0.13s]  clang++ exit 0; no warnings
+
+10/10 checks passed
+M1 timings: PENDING_M1

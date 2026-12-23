@@ -1,0 +1,26 @@
+test_no_heldout_access_in_sources (__main__.TestGovernance.test_no_heldout_access_in_sources) ... ok
+test_results_json_pending_m1 (__main__.TestGovernance.test_results_json_pending_m1) ... ok
+test_runtime (__main__.TestGovernance.test_runtime) ... ok
+test_stacks_monotone (__main__.TestGovernance.test_stacks_monotone) ... ok
+test_absorbed_matches_9_reference (__main__.TestLedger.test_absorbed_matches_9_reference) ... ok
+test_baselines_match_bounds (__main__.TestLedger.test_baselines_match_bounds) ... ok
+test_quantizers (__main__.TestLedger.test_quantizers) ... ok
+test_byte_identities (__main__.TestPair1.test_byte_identities) ... ok
+test_finite_and_reference (__main__.TestPair1.test_finite_and_reference) ... ok
+test_ternary_kv_b_worse_than_q4_weights (__main__.TestPair1.test_ternary_kv_b_worse_than_q4_weights) ... ok
+test_bytes_match_8_notes (__main__.TestPair2.test_bytes_match_8_notes) ... ok
+test_needle (__main__.TestPair2.test_needle) ... ok
+test_rope_bug_detected_and_fixed (__main__.TestPair2.test_rope_bug_detected_and_fixed) ... ok
+test_skip_rate (__main__.TestPair2.test_skip_rate) ... ok
+test_static_pattern_kv_mode_irrelevant_for_outputs (__main__.TestPair2.test_static_pattern_kv_mode_irrelevant_for_outputs) ... ok
+test_compounding_subadditive (__main__.TestPair3.test_compounding_subadditive) ... ok
+test_kavg_and_finite (__main__.TestPair3.test_kavg_and_finite) ... ok
+test_no_double_counting (__main__.TestPair3.test_no_double_counting) ... ok
+test_builder_b_budget_reused (__main__.TestPair4.test_builder_b_budget_reused) ... ok
+test_dynamic_cap_double_budgets (__main__.TestPair4.test_dynamic_cap_double_budgets) ... ok
+test_unions_and_caps (__main__.TestPair4.test_unions_and_caps) ... ok
+
+----------------------------------------------------------------------
+Ran 21 tests in 11.625s
+
+OK

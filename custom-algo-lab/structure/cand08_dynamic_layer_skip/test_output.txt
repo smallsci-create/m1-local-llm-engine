@@ -1,0 +1,15 @@
+PASS test_byte_model_reproduces_bounds (0.0s)
+PASS test_byte_model_latent_kv_and_composition_with_cand9 (0.0s)
+PASS test_kv_mode_byte_costs (0.0s)
+PASS test_dynamic_pattern_byte_accounting (22.7s)
+PASS test_gate_calibration_hits_target_skip_rate (110.3s)
+PASS test_protected_layers_never_skipped (0.0s)
+PASS test_controller_tracks_changed_target (42.4s)
+PASS test_kv_omit_outputs_finite_and_slot_accounting (3.1s)
+PASS test_full_stack_equals_baseline_when_nothing_skipped (0.4s)
+PASS test_kv_modes_quality_comparison (0.0s)
+PASS test_quality_vs_skip_rate_sweep (62.7s)
+PASS test_needle_long_range_dependency (205.0s)
+PASS test_residual_profile_shape (3.3s)
+
+13 passed, 0 failed, 13 total
