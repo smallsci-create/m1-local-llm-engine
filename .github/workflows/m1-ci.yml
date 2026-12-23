@@ -65,7 +65,7 @@ jobs:
   # ---------------------------------------------------------------------------
   engine-ci:
     name: Engine CPU + Metal checks (macos-14)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -303,7 +303,7 @@ jobs:
   qwen3-8b-4bit:
     name: "Optional: Qwen3-8B-4bit decode baseline (~4.5 GB)"
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_qwen3_8b_4bit }}
-    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    runs-on: ${{ inputs.runner_label || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -352,7 +352,7 @@ jobs:
   tq1-0-floor:
     name: "Optional: llama.cpp TQ1_0 floor (~2.21 GB)"
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_tq1_0 }}
-    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    runs-on: ${{ inputs.runner_label || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -400,7 +400,7 @@ jobs:
   moe-16b:
     name: "Optional: 16B MoE (~9 GB) - larger runner guard"
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_16b_moe && inputs.larger_runner }}
-    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    runs-on: ${{ inputs.runner_label || 'macos-latest' }}
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
@@ -452,7 +452,7 @@ jobs:
   moe-16b-skipped:
     name: "16B MoE skipped (needs larger runner)"
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_16b_moe && !inputs.larger_runner }}
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     steps:
       - name: Explain skip
