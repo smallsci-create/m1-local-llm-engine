@@ -6,6 +6,9 @@
 // =============================================================================
 
 #include "cpu_ref_ops.hpp"
+#include "safetensors_loader.hpp"
+#include <unistd.h>
+#include <sys/stat.h>
 
 #include <cmath>
 #include <limits>
@@ -1275,6 +1278,220 @@ void test_c1_c11_split_precision_mla_kv(std::mt19937& rng) {
     record_result("C1 #11 MLA Quant KV MXFP4_G32 (400B, 16h-shared FP16)", c_mx_sim > 0.990 && e_mx.max_abs < 5e-2, bmx);
 }
 
+// -----------------------------------------------------------------------------
+// Safetensors / MLX Q4_G64 Weight-Slice Loader & JSON Schema Tests
+// -----------------------------------------------------------------------------
+void test_safetensors_f16_f32_bf16_roundtrip(std::mt19937& rng) {
+    const std::string path = "/tmp/a7_test_dtypes_" + std::to_string(::getpid()) + ".safetensors";
+    auto f32_vals = rand_normal(rng, 32u, 1.0f);
+    std::vector<uint16_t> f16_vals(32u), bf16_vals(32u);
+    for (size_t i = 0; i < 32u; ++i) {
+        f16_vals[i]  = f32_to_f16(f32_vals[i]);
+        bf16_vals[i] = f32_to_bf16(f32_vals[i]);
+    }
+
+    SafetensorsWriteEntry e_f32{"t_f32", SafetensorsDType::F32, {4u, 8u}, std::vector<uint8_t>(32u * 4u)};
+    std::memcpy(e_f32.data.data(), f32_vals.data(), 32u * 4u);
+    SafetensorsWriteEntry e_f16{"t_f16", SafetensorsDType::F16, {32u}, std::vector<uint8_t>(32u * 2u)};
+    std::memcpy(e_f16.data.data(), f16_vals.data(), 32u * 2u);
+    SafetensorsWriteEntry e_bf16{"t_bf16", SafetensorsDType::BF16, {2u, 16u}, std::vector<uint8_t>(32u * 2u)};
+    std::memcpy(e_bf16.data.data(), bf16_vals.data(), 32u * 2u);
+
+    std::string err;
+    bool ok = write_safetensors_file(path, {e_f32, e_f16, e_bf16}, err);
+    SafetensorsArchive ar;
+    if (ok) ok = ar.open(path, err);
+
+    std::vector<float> out_f32, out_f16, out_bf16;
+    if (ok) ok = ar.read_tensor_f32("t_f32", out_f32, err);
+    if (ok) ok = ar.read_tensor_f32("t_f16", out_f16, err);
+    if (ok) ok = ar.read_tensor_f32("t_bf16", out_bf16, err);
+
+    double max_err_f32 = 0.0, max_err_f16 = 0.0, max_err_bf16 = 0.0;
+    if (ok) {
+        for (size_t i = 0; i < 32u; ++i) {
+            max_err_f32  = std::max(max_err_f32,  static_cast<double>(std::fabs(out_f32[i]  - f32_vals[i])));
+            max_err_f16  = std::max(max_err_f16,  static_cast<double>(std::fabs(out_f16[i]  - f16_to_f32(f16_vals[i]))));
+            max_err_bf16 = std::max(max_err_bf16, static_cast<double>(std::fabs(out_bf16[i] - bf16_to_f32(bf16_vals[i]))));
+        }
+        ok = (max_err_f32 == 0.0 && max_err_f16 == 0.0 && max_err_bf16 == 0.0);
+    }
+    std::remove(path.c_str());
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "f32_err=%.1e, f16_err=%.1e, bf16_err=%.1e", max_err_f32, max_err_f16, max_err_bf16);
+    record("Safetensors F32/F16/BF16 round-trip slice reads", ok, ok ? buf : err);
+}
+
+void test_safetensors_sharded_index_and_config(std::mt19937& rng) {
+    const std::string dir = "/tmp/a7_test_sharded_" + std::to_string(::getpid());
+    ::mkdir(dir.c_str(), 0700);
+    const std::string s1 = dir + "/model-00001-of-00002.safetensors";
+    const std::string s2 = dir + "/model-00002-of-00002.safetensors";
+    const std::string idx = dir + "/model.safetensors.index.json";
+    const std::string cfg = dir + "/config.json";
+
+    auto v1 = rand_normal(rng, 16u, 0.5f);
+    auto v2 = rand_normal(rng, 16u, 0.5f);
+    SafetensorsWriteEntry e1{"model.layers.0.norm.weight", SafetensorsDType::F32, {16u}, std::vector<uint8_t>(64u)};
+    std::memcpy(e1.data.data(), v1.data(), 64u);
+    SafetensorsWriteEntry e2{"model.layers.1.norm.weight", SafetensorsDType::F32, {16u}, std::vector<uint8_t>(64u)};
+    std::memcpy(e2.data.data(), v2.data(), 64u);
+
+    std::string err;
+    bool ok = write_safetensors_file(s1, {e1}, err) && write_safetensors_file(s2, {e2}, err);
+    if (ok) {
+        std::ofstream ofs(idx);
+        ofs << "{\"metadata\":{},\"weight_map\":{"
+            << "\"model.layers.0.norm.weight\":\"model-00001-of-00002.safetensors\","
+            << "\"model.layers.1.norm.weight\":\"model-00002-of-00002.safetensors\"}}";
+    }
+    if (ok) {
+        std::ofstream ofs(cfg);
+        ofs << "{\"model_type\":\"deepseek_v2\",\"hidden_size\":2048,\"num_hidden_layers\":27,"
+            << "\"vocab_size\":102400,\"num_attention_heads\":16,\"kv_lora_rank\":512,"
+            << "\"qk_rope_head_dim\":64,\"n_routed_experts\":64,\"num_experts_per_tok\":6,"
+            << "\"quantization\":{\"group_size\":64,\"bits\":4}}";
+    }
+
+    ModelConfigInfo mcfg;
+    SafetensorsArchive ar;
+    std::vector<float> r1, r2;
+    if (ok) ok = load_model_config(dir, mcfg, err);
+    if (ok) ok = ar.open(dir, err);
+    if (ok) ok = (ar.shard_count() == 2u && ar.tensor_count() == 2u);
+    if (ok) ok = ar.read_tensor_f32("model.layers.0.norm.weight", r1, err) &&
+                 ar.read_tensor_f32("model.layers.1.norm.weight", r2, err);
+    if (ok) {
+        ok = (mcfg.model_type == "deepseek_v2" && mcfg.hidden_size == 2048u && mcfg.num_hidden_layers == 27u &&
+              mcfg.vocab_size == 102400u && mcfg.kv_lora_rank == 512u && mcfg.n_routed_experts == 64u &&
+              mcfg.quant_group_size == 64u && mcfg.quant_bits == 4u && r1 == v1 && r2 == v2);
+    }
+
+    std::remove(s1.c_str()); std::remove(s2.c_str());
+    std::remove(idx.c_str()); std::remove(cfg.c_str());
+    ::rmdir(dir.c_str());
+    record("Safetensors sharded index.json + config.json inspector", ok,
+           ok ? "2 shards, 2 tensors, DeepSeek-V2-Lite config parsed" : err);
+}
+
+void test_safetensors_mlx_q4_g64_exact_gemv_parity(std::mt19937& rng) {
+    const std::string path = "/tmp/a7_test_mlx_q4_" + std::to_string(::getpid()) + ".safetensors";
+    const uint32_t N = 128u, K = 256u;
+    auto Wf = rand_normal(rng, static_cast<size_t>(N) * K, 0.25f);
+    auto xf = rand_normal(rng, K, 0.3f);
+    auto xh = vec_f32_to_f16(xf);
+
+    std::vector<Q4G64Block> direct_blocks(static_cast<size_t>(N) * (K / 64u));
+    quantize_q4_g64(Wf.data(), Wf.size(), direct_blocks.data());
+
+    std::vector<SafetensorsWriteEntry> entries;
+    make_mlx_q4_g64_entries("model.layers.0.self_attn.o_proj", N, K, direct_blocks, entries, SafetensorsDType::F16);
+    make_mlx_q4_g64_entries("model.layers.0.mlp.shared_gate", N, K, direct_blocks, entries, SafetensorsDType::BF16);
+
+    std::string err;
+    bool ok = write_safetensors_file(path, entries, err);
+    SafetensorsArchive ar;
+    std::string auto_prefix;
+    MlxQ4Layer loaded_f16, loaded_bf16;
+    if (ok) ok = ar.open(path, err);
+    if (ok) ok = ar.find_first_mlx_q4_prefix(auto_prefix);
+    if (ok) ok = load_mlx_q4_g64_layer(ar, "model.layers.0.self_attn.o_proj", loaded_f16, err);
+    if (ok) ok = load_mlx_q4_g64_layer(ar, "model.layers.0.mlp.shared_gate", loaded_bf16, err);
+
+    double max_abs_f16 = 0.0, max_abs_bf16 = 0.0;
+    if (ok) {
+        std::vector<uint16_t> y_direct(N), y_f16(N), y_bf16(N);
+        sim_q4_g64_gemv_f16(direct_blocks.data(),    xh.data(), y_direct.data(), N, K);
+        sim_q4_g64_gemv_f16(loaded_f16.blocks.data(), xh.data(), y_f16.data(),    N, K);
+        sim_q4_g64_gemv_f16(loaded_bf16.blocks.data(), xh.data(), y_bf16.data(),  N, K);
+        for (uint32_t i = 0; i < N; ++i) {
+            max_abs_f16  = std::max(max_abs_f16,  static_cast<double>(std::fabs(f16_to_f32(y_direct[i]) - f16_to_f32(y_f16[i]))));
+            max_abs_bf16 = std::max(max_abs_bf16, static_cast<double>(std::fabs(f16_to_f32(y_direct[i]) - f16_to_f32(y_bf16[i]))));
+        }
+        // Also verify BF16-scale conversion matches direct BF16->F16 rounded blocks bit-for-bit
+        std::vector<Q4G64Block> bf16_ref_blocks = direct_blocks;
+        for (auto& b : bf16_ref_blocks) {
+            b.scale = f32_to_f16(bf16_to_f32(f32_to_bf16(f16_to_f32(b.scale))));
+            b.bias  = f32_to_f16(bf16_to_f32(f32_to_bf16(f16_to_f32(b.bias))));
+        }
+        std::vector<uint16_t> y_bf16_ref(N);
+        sim_q4_g64_gemv_f16(bf16_ref_blocks.data(), xh.data(), y_bf16_ref.data(), N, K);
+        double max_abs_bf16_exact = 0.0;
+        for (uint32_t i = 0; i < N; ++i) {
+            max_abs_bf16_exact = std::max(max_abs_bf16_exact, static_cast<double>(std::fabs(f16_to_f32(y_bf16_ref[i]) - f16_to_f32(y_bf16[i]))));
+        }
+        ok = (max_abs_f16 == 0.0 && max_abs_bf16_exact == 0.0 && max_abs_bf16 <= 0.1 && loaded_f16.N == N && loaded_f16.K == K);
+    }
+    std::remove(path.c_str());
+    char buf[192];
+    std::snprintf(buf, sizeof(buf), "F16_scales max_abs_err=%.1e (exact=0), BF16_scales max_abs_err=%.2e", max_abs_f16, max_abs_bf16);
+    record("Safetensors MLX Q4_G64 -> Q4G64Block exact GEMV parity", ok, err.empty() ? buf : err);
+}
+
+void test_safetensors_malformed_bounds_safety() {
+    const std::string base = "/tmp/a7_test_bad_" + std::to_string(::getpid());
+    bool all_rejected = true;
+    int cases = 0;
+    auto check_reject = [&](const std::string& suffix, const std::vector<uint8_t>& bytes) {
+        ++cases;
+        const std::string p = base + suffix;
+        {
+            std::ofstream ofs(p, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        SafetensorsArchive ar;
+        std::string err;
+        if (ar.open(p, err) || err.empty()) all_rejected = false;
+        std::remove(p.c_str());
+    };
+
+    // Case 1: truncated (< 8 bytes)
+    check_reject("_trunc.safetensors", {1, 2, 3});
+    // Case 2: huge header length > file size
+    check_reject("_hugelen.safetensors", {0xFF, 0xFF, 0xFF, 0x7F, 0, 0, 0, 0, '{', '}'});
+    // Case 3: out-of-bounds data_offsets
+    {
+        const std::string hdr = "{\"bad\":{\"dtype\":\"F32\",\"shape\":[4],\"data_offsets\":[0,9999]}}";
+        std::vector<uint8_t> buf(8u + hdr.size() + 16u, 0u);
+        detail::write_le64(buf.data(), static_cast<uint64_t>(hdr.size()));
+        std::memcpy(buf.data() + 8u, hdr.data(), hdr.size());
+        check_reject("_oob.safetensors", buf);
+    }
+    // Case 4: malformed JSON header
+    {
+        const std::string hdr = "{not_valid_json";
+        std::vector<uint8_t> buf(8u + hdr.size(), 0u);
+        detail::write_le64(buf.data(), static_cast<uint64_t>(hdr.size()));
+        std::memcpy(buf.data() + 8u, hdr.data(), hdr.size());
+        check_reject("_badjson.safetensors", buf);
+    }
+
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%d/4 malformed headers cleanly rejected (0 UB/OOB)", all_rejected ? cases : 0);
+    record("Safetensors malformed-header & OOB bounds safety", all_rejected, buf);
+}
+
+void test_json_schema_parser_roundtrip() {
+    const std::string sample =
+        "{\"status\":\"MEASURED_METAL\",\"device\":\"Apple M1\",\"ctx\":4096,"
+        "\"kv_fmt\":\"q4\",\"lm_mode\":\"10a\",\"active_k\":3,"
+        "\"dispatches_per_cb\":19,\"bytes_per_step\":29540000,"
+        "\"gpu_us_median\":645.250,\"wall_us_median\":710.100,"
+        "\"effective_gbs\":45.780,\"projected_27l_tok_s\":134.200}";
+    JsonVal root;
+    std::string err;
+    JsonParser parser(sample);
+    bool ok = parser.parse(root, err);
+    if (ok) {
+        ok = (root.get("status") && root.get("status")->as_string() == "MEASURED_METAL" &&
+              root.get("ctx") && root.get("ctx")->as_u64() == 4096u &&
+              root.get("dispatches_per_cb") && root.get("dispatches_per_cb")->as_u64() == 19u &&
+              json_escape("a\"b\\c") == "a\\\"b\\\\c");
+    }
+    record("JSON parser & --bench-layer/--json schema round-trip", ok,
+           ok ? "parsed 12-field bench-layer JSON cleanly" : err);
+}
+
 int main() {
     std::mt19937 rng(20261223u);
 
@@ -1343,6 +1560,13 @@ int main() {
     test_c1_c5_clamped_adaptive_topk_phase_shift();
     test_c1_c10_two_stage_lm_head(rng);
     test_c1_c11_split_precision_mla_kv(rng);
+
+    // Safetensors / MLX Q4_G64 weight-slice loader & JSON schema tests
+    test_safetensors_f16_f32_bf16_roundtrip(rng);
+    test_safetensors_sharded_index_and_config(rng);
+    test_safetensors_mlx_q4_g64_exact_gemv_parity(rng);
+    test_safetensors_malformed_bounds_safety();
+    test_json_schema_parser_roundtrip();
 
     // Summary table
     std::printf("\n==========================================================================================\n");

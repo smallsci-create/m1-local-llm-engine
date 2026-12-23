@@ -10,9 +10,9 @@ METAL_SRCS := q4_gemv_apple7.metal decode_ops_apple7.metal mla_absorbed_apple7.m
               two_stage_lm_head_apple7.metal mla_quant_latent_apple7.metal
 
 HEADERS    := q4_types.h cpu_ref_ops.hpp mla_ternary_ops.hpp mxfp4_ops.hpp \
-              cycle1_guards.hpp two_stage_lm_head_ops.hpp mla_quant_latent_ops.hpp byte_ledger.hpp
+              cycle1_guards.hpp two_stage_lm_head_ops.hpp mla_quant_latent_ops.hpp byte_ledger.hpp safetensors_loader.hpp
 
-.PHONY: all test test-asan run m1 m1-ci-ab metallib check-metal check-host clean
+.PHONY: all test test-asan run m1 m1-ci-ab m1-bench-layer metallib check-metal check-host clean
 
 all: test run
 
@@ -44,6 +44,10 @@ m1: engine_host.mm $(HEADERS) $(METAL_SRCS)
 # macOS Apple Silicon M1: run all mandatory Cycle 1 M1 CI A/B hooks
 m1-ci-ab: m1
 	./engine_host --m1-ci-ab
+
+# macOS Apple Silicon M1: single-command-buffer fused 1-layer decode + LM head bench
+m1-bench-layer: m1
+	./engine_host --bench-layer --ctx 4096 --kv-fmt q4 --lm-mode 10a --active-k 3 --json
 
 # macOS Apple Silicon M1: offline compile .metal -> .air -> apple7_engine.metallib
 metallib: $(METAL_SRCS) q4_types.h

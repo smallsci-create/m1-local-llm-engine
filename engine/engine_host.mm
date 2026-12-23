@@ -5,8 +5,11 @@
 // Features:
 //   - Zero-Xcode runtime MSL compilation (inlines q4_types.h into .metal source)
 //   - Full GPU-vs-CPU correctness suite for all kernels (incl. OCP MXFP4)
-//   - Microbenchmarks (GB/s & us/call) for Dense 8B, DeepSeek-V2-Lite MoE, and
-//     1K vs 4K Q8 Split-KV Decode Attention
+//   - Mandatory Cycle 1 M1 CI A/B hooks (--ab-ternary-vs-q4, --ab-mla-kv,
+//     --ab-lm-head-gate, --m1-ci-ab) with optional --json output
+//   - Single-command-buffer fused 1-layer decode + LM head harness (--bench-layer)
+//     with MTLSharedEvent pipelining and GPUStartTime/GPUEndTime timestamps
+//   - Real MLX .safetensors weight-slice GPU parity & timing (--load-safetensors)
 //
 // Build on macOS M1:
 //   make m1 && ./engine_host
@@ -21,7 +24,9 @@
 #include "cycle1_guards.hpp"
 #include "two_stage_lm_head_ops.hpp"
 #include "mla_quant_latent_ops.hpp"
+#include "safetensors_loader.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -99,8 +104,70 @@ std::vector<float> rand_normal(std::mt19937& rng, size_t n, float stddev = 0.25f
     return v;
 }
 
+// Fast deterministic filler for large benchmark weight buffers (avoids multi-second CPU RNG setup in CI)
+void fill_q4_blocks_fast(std::vector<Q4G64Block>& blocks, uint32_t seed) {
+    uint32_t s = seed ? seed : 0x9E3779B9u;
+    const uint16_t sc = f32_to_f16(0.03125f);
+    const uint16_t bi = f32_to_f16(-0.25f);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i].scale = sc;
+        blocks[i].bias  = bi;
+        for (int j = 0; j < 32; j += 4) {
+            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+            blocks[i].qs[j + 0] = static_cast<uint8_t>(s & 0xFFu);
+            blocks[i].qs[j + 1] = static_cast<uint8_t>((s >> 8u) & 0xFFu);
+            blocks[i].qs[j + 2] = static_cast<uint8_t>((s >> 16u) & 0xFFu);
+            blocks[i].qs[j + 3] = static_cast<uint8_t>((s >> 24u) & 0xFFu);
+        }
+    }
+}
+
+void fill_mxfp4_blocks_fast(std::vector<Mxfp4Block32>& blocks, uint32_t seed) {
+    uint32_t s = seed ? seed : 0xA5A55A5Au;
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i].e8m0 = 123u; // 2^-4 scale
+        for (int j = 0; j < 16; j += 4) {
+            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+            blocks[i].qs[j + 0] = static_cast<uint8_t>(s & 0xFFu);
+            blocks[i].qs[j + 1] = static_cast<uint8_t>((s >> 8u) & 0xFFu);
+            blocks[i].qs[j + 2] = static_cast<uint8_t>((s >> 16u) & 0xFFu);
+            blocks[i].qs[j + 3] = static_cast<uint8_t>((s >> 24u) & 0xFFu);
+        }
+    }
+}
+
+void fill_q8_g64_blocks_fast(std::vector<Q8G64Block>& blocks, uint32_t seed) {
+    uint32_t s = seed ? seed : 0x13579BDFu;
+    const uint16_t sc = f32_to_f16(0.0078125f);
+    const uint16_t bi = f32_to_f16(-1.0f);
+    for (size_t i = 0; i < blocks.size(); ++i) {
+        blocks[i].scale = sc;
+        blocks[i].bias  = bi;
+        for (int j = 0; j < 64; j += 4) {
+            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+            blocks[i].qs[j + 0] = static_cast<uint8_t>(s & 0xFFu);
+            blocks[i].qs[j + 1] = static_cast<uint8_t>((s >> 8u) & 0xFFu);
+            blocks[i].qs[j + 2] = static_cast<uint8_t>((s >> 16u) & 0xFFu);
+            blocks[i].qs[j + 3] = static_cast<uint8_t>((s >> 24u) & 0xFFu);
+        }
+    }
+}
+
+double compute_median(std::vector<double> v) {
+    if (v.empty()) return 0.0;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return (n & 1u) ? v[n / 2u] : 0.5 * (v[n / 2u - 1u] + v[n / 2u]);
+}
+
+struct TimingPair {
+    double gpu_us  = 0.0; // > 0 when Metal GPUStartTime/GPUEndTime supported
+    double wall_us = 0.0;
+    double effective_us() const { return (gpu_us > 0.0) ? gpu_us : wall_us; }
+};
+
 // Helper: measure average us/dispatch over `iters` batched dispatches in one command buffer
-double benchmark_dispatches(
+TimingPair benchmark_dispatches_timed(
     id<MTLCommandQueue> queue, int warmup, int iters,
     void (^encode_one)(id<MTLComputeCommandEncoder>)
 ) {
@@ -115,6 +182,7 @@ double benchmark_dispatches(
         }
     }
 
+    TimingPair tp{};
     auto t0 = std::chrono::steady_clock::now();
     @autoreleasepool {
         id<MTLCommandBuffer> cb = [queue commandBuffer];
@@ -125,13 +193,24 @@ double benchmark_dispatches(
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
+        const double gs = cb.GPUStartTime;
+        const double ge = cb.GPUEndTime;
+        if (gs > 0.0 && ge > gs) {
+            tp.gpu_us = ((ge - gs) * 1e6) / static_cast<double>(iters);
+        }
     }
     auto t1 = std::chrono::steady_clock::now();
-    double total_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
-    return total_us / static_cast<double>(iters);
+    const double total_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+    tp.wall_us = total_us / static_cast<double>(iters);
+    return tp;
 }
 
-} // namespace
+double benchmark_dispatches(
+    id<MTLCommandQueue> queue, int warmup, int iters,
+    void (^encode_one)(id<MTLComputeCommandEncoder>)
+) {
+    return benchmark_dispatches_timed(queue, warmup, iters, encode_one).effective_us();
+}
 
 // =============================================================================
 // Mandatory Cycle 1 M1 CI A/B Hooks (PENDING_M1 until run on base Apple M1)
@@ -139,16 +218,31 @@ double benchmark_dispatches(
 //   --ab-mla-kv        : #11 q4_g64 vs mxfp4_g32 vs q8_g64 vs #9 FP16 MLA KV
 //   --ab-lm-head-gate  : #10a SVD (>=85% gate) vs #10b EXP-010 Ternary vs Q4
 //   --m1-ci-ab         : run all three A/B hooks
+//   --json             : emit machine-parseable JSON instead of M1_CI_AB|...
 // =============================================================================
 
-void run_ab_ternary_vs_q4(id<MTLDevice> device, id<MTLCommandQueue> queue, std::mt19937& rng) {
+struct AbEntry {
+    std::string hook;
+    std::string variant;
+    std::string extra_key;
+    std::string extra_val;
+    uint64_t bytes = 0u;
+    double gpu_us  = 0.0;
+    double wall_us = 0.0;
+    double us      = 0.0;
+    double gbs     = 0.0;
+    std::string svd_gate_min;
+};
+
+std::vector<AbEntry> run_ab_ternary_vs_q4(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                          std::mt19937& rng, bool emit_text) {
     id<MTLLibrary> libQ4   = compile_library(device, "q4_gemv_apple7.metal");
     id<MTLLibrary> libMx   = compile_library(device, "mxfp4_gemv_apple7.metal");
     id<MTLLibrary> libTern = compile_library(device, "ternary_gemv_apple7.metal");
 
     id<MTLComputePipelineState> psoQ4   = make_pipeline(device, libQ4,   "q4_g64_gemv_f16");
     id<MTLComputePipelineState> psoMx   = make_pipeline(device, libMx,   "mxfp4_g32_gemv_f16");
-    id<MTLComputePipelineState> psoTern = make_pipeline(device, libTern, "ternary_g160_gemv_f16");
+    id<MTLComputePipelineState> psoTern = make_pipeline(device, libTern, "ternary_160_gemv_f16");
 
     const uint32_t M = 1408u, K = 2048u; // DeepSeek-V2-Lite expert projection
     auto Wf = rand_normal(rng, static_cast<size_t>(M) * K, 0.2f);
@@ -173,36 +267,43 @@ void run_ab_ternary_vs_q4(id<MTLDevice> device, id<MTLCommandQueue> queue, std::
     Mxfp4GemvParams mp{M, K, K / 32u, 0u};
     TernaryGemvParams tp{M, K, t_blocks_row, 0u};
 
-    double us_q4 = benchmark_dispatches(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
+    TimingPair t_q4 = benchmark_dispatches_timed(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:psoQ4];
         [e setBuffer:bQ4 offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
         [e setBuffer:bY  offset:0 atIndex:2]; [e setBytes:&gp length:sizeof(gp) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     });
-    double us_mx = benchmark_dispatches(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
+    TimingPair t_mx = benchmark_dispatches_timed(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:psoMx];
         [e setBuffer:bMx offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
         [e setBuffer:bY  offset:0 atIndex:2]; [e setBytes:&mp length:sizeof(mp) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     });
-    double us_t = benchmark_dispatches(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
+    TimingPair t_t = benchmark_dispatches_timed(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:psoTern];
         [e setBuffer:bT  offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
         [e setBuffer:bY  offset:0 atIndex:2]; [e setBytes:&tp length:sizeof(tp) atIndex:3];
         [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
     });
 
-    auto emit = [](const char* variant, size_t bytes, double us) {
-        double gbs = (static_cast<double>(bytes) / 1e9) / (us * 1e-6);
-        std::printf("M1_CI_AB|hook=ternary_vs_q4|variant=%s|shape=1408x2048|bytes=%zu|us=%.2f|gbs=%.2f\n",
-                    variant, bytes, us, gbs);
+    std::vector<AbEntry> out;
+    auto push = [&](const char* variant, size_t bytes, const TimingPair& tm) {
+        const double eff = tm.effective_us();
+        const double gbs = (eff > 0.0) ? ((static_cast<double>(bytes) / 1e9) / (eff * 1e-6)) : 0.0;
+        if (emit_text) {
+            std::printf("M1_CI_AB|hook=ternary_vs_q4|variant=%s|shape=1408x2048|bytes=%zu|us=%.2f|gbs=%.2f\n",
+                        variant, bytes, eff, gbs);
+        }
+        out.push_back({"ternary_vs_q4", variant, "shape", "1408x2048", bytes, tm.gpu_us, tm.wall_us, eff, gbs, ""});
     };
-    emit("q4_g64",        Wq4.size() * sizeof(Q4G64Block),     us_q4);
-    emit("mxfp4_g32",     Wmx.size() * sizeof(Mxfp4Block32),   us_mx);
-    emit("ternary_g160",  Wt.size()  * sizeof(TernaryBlock160), us_t);
+    push("q4_g64",        Wq4.size() * sizeof(Q4G64Block),     t_q4);
+    push("mxfp4_g32",     Wmx.size() * sizeof(Mxfp4Block32),   t_mx);
+    push("ternary_g160",  Wt.size()  * sizeof(TernaryBlock160), t_t);
+    return out;
 }
 
-void run_ab_mla_kv(id<MTLDevice> device, id<MTLCommandQueue> queue, std::mt19937& rng) {
+std::vector<AbEntry> run_ab_mla_kv(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                   std::mt19937& rng, bool emit_text) {
     id<MTLLibrary> libMla11 = compile_library(device, "mla_quant_latent_apple7.metal");
     id<MTLComputePipelineState> psoQ4  = make_pipeline(device, libMla11, "mla_latent_decode_q4g64_apple7");
     id<MTLComputePipelineState> psoMx  = make_pipeline(device, libMla11, "mla_latent_decode_mxfp4g32_apple7");
@@ -237,9 +338,10 @@ void run_ab_mla_kv(id<MTLDevice> device, id<MTLCommandQueue> queue, std::mt19937
     id<MTLBuffer> bOut = [device newBufferWithLength:H * dc * 2         options:MTLResourceStorageModeShared];
 
     MLALatentQuantParams p{T, S, scale, 0u};
+    std::vector<AbEntry> out;
 
     auto bench_variant = [&](const char* name, id<MTLComputePipelineState> pso, id<MTLBuffer> bCkv, size_t kv_bytes) {
-        double us = benchmark_dispatches(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
+        TimingPair tm = benchmark_dispatches_timed(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
             [e setComputePipelineState:pso];
             [e setBuffer:bQa offset:0 atIndex:0];  [e setBuffer:bQp offset:0 atIndex:1];
             [e setBuffer:bCkv offset:0 atIndex:2]; [e setBuffer:bKpe offset:0 atIndex:3];
@@ -253,9 +355,13 @@ void run_ab_mla_kv(id<MTLDevice> device, id<MTLCommandQueue> queue, std::mt19937
             [e setBytes:&p length:sizeof(p) atIndex:4];
             [e dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
         });
-        double gbs = (static_cast<double>(kv_bytes) / 1e9) / (us * 1e-6);
-        std::printf("M1_CI_AB|hook=mla_kv_4k|variant=%s|L=%u|bytes=%zu|us=%.2f|gbs=%.2f\n",
-                    name, T, kv_bytes, us, gbs);
+        const double eff = tm.effective_us();
+        const double gbs = (eff > 0.0) ? ((static_cast<double>(kv_bytes) / 1e9) / (eff * 1e-6)) : 0.0;
+        if (emit_text) {
+            std::printf("M1_CI_AB|hook=mla_kv_4k|variant=%s|L=%u|bytes=%zu|us=%.2f|gbs=%.2f\n",
+                        name, T, kv_bytes, eff, gbs);
+        }
+        out.push_back({"mla_kv_4k", name, "L", std::to_string(T), kv_bytes, tm.gpu_us, tm.wall_us, eff, gbs, ""});
     };
     bench_variant("c11_q4_g64",    psoQ4, bQ4, static_cast<size_t>(T) * 416u);
     bench_variant("c11_mxfp4_g32", psoMx, bMx, static_cast<size_t>(T) * 400u);
@@ -268,27 +374,33 @@ void run_ab_mla_kv(id<MTLDevice> device, id<MTLCommandQueue> queue, std::mt19937
     auto ckv_h = vec_f32_to_f16(ckv_f);
     id<MTLBuffer> bCkv9 = [device newBufferWithBytes:ckv_h.data() length:ckv_h.size() * 2 options:MTLResourceStorageModeShared];
     MlaParams mp9{}; mp9.n_heads = H; mp9.d_c = dc; mp9.d_r = dr; mp9.d_nope = 128u; mp9.d_v = 128u; mp9.seq_len = T; mp9.num_splits = S; mp9.scale = scale; mp9.max_seq_len = T;
-    double us_c9 = benchmark_dispatches(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
+    TimingPair tm_c9 = benchmark_dispatches_timed(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso9Split];
         [e setBuffer:bQa offset:0 atIndex:0];   [e setBuffer:bQp offset:0 atIndex:1];
         [e setBuffer:bCkv9 offset:0 atIndex:2]; [e setBuffer:bKpe offset:0 atIndex:3];
         [e setBuffer:bPm offset:0 atIndex:4];   [e setBuffer:bPl offset:0 atIndex:5];
         [e setBuffer:bPo offset:0 atIndex:6];   [e setBytes:&mp9 length:sizeof(mp9) atIndex:7];
-        [e dispatchThreadgroups:MTLSizeMake(S, H, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(H, S, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
         [e setComputePipelineState:pso9Red];
         [e setBuffer:bPm offset:0 atIndex:0]; [e setBuffer:bPl offset:0 atIndex:1];
         [e setBuffer:bPo offset:0 atIndex:2]; [e setBuffer:bOut offset:0 atIndex:3];
         [e setBytes:&mp9 length:sizeof(mp9) atIndex:4];
-        [e dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        [e dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     });
     const size_t c9_bytes = static_cast<size_t>(T) * 1152u;
-    const double c9_gbs = (static_cast<double>(c9_bytes) / 1e9) / (us_c9 * 1e-6);
-    std::printf("M1_CI_AB|hook=mla_kv_4k|variant=c9_fp16_ref|L=%u|bytes=%zu|us=%.2f|gbs=%.2f\n",
-                T, c9_bytes, us_c9, c9_gbs);
+    const double c9_eff = tm_c9.effective_us();
+    const double c9_gbs = (c9_eff > 0.0) ? ((static_cast<double>(c9_bytes) / 1e9) / (c9_eff * 1e-6)) : 0.0;
+    if (emit_text) {
+        std::printf("M1_CI_AB|hook=mla_kv_4k|variant=c9_fp16_ref|L=%u|bytes=%zu|us=%.2f|gbs=%.2f\n",
+                    T, c9_bytes, c9_eff, c9_gbs);
+    }
+    out.push_back({"mla_kv_4k", "c9_fp16_ref", "L", std::to_string(T), c9_bytes, tm_c9.gpu_us, tm_c9.wall_us, c9_eff, c9_gbs, ""});
+    return out;
 }
 
-void run_ab_lm_head_gate(id<MTLDevice> device, id<MTLCommandQueue> queue, std::mt19937& rng) {
+std::vector<AbEntry> run_ab_lm_head_gate(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                         std::mt19937& rng, bool emit_text) {
     id<MTLLibrary> libLm = compile_library(device, "two_stage_lm_head_apple7.metal");
     id<MTLComputePipelineState> pso10aU   = make_pipeline(device, libLm, "lm_head_10a_stage1_u_q4g64");
     id<MTLComputePipelineState> pso10aV   = make_pipeline(device, libLm, "lm_head_10a_stage1_v_q4g64");
@@ -328,7 +440,7 @@ void run_ab_lm_head_gate(id<MTLDevice> device, id<MTLCommandQueue> queue, std::m
     LmHeadTernaryParams pt{V, D, T_mat.k_pad, T_mat.groups_per_row};
     LmHeadStage2Params ps2{M, D, b_d, 0u};
 
-    double us_10a = benchmark_dispatches(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
+    TimingPair t_10a = benchmark_dispatches_timed(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso10aU];
         [e setBuffer:bU offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
         [e setBuffer:bH offset:0 atIndex:2]; [e setBytes:&pu length:sizeof(pu) atIndex:3];
@@ -346,7 +458,7 @@ void run_ab_lm_head_gate(id<MTLDevice> device, id<MTLCommandQueue> queue, std::m
         [e dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     });
 
-    double us_10b = benchmark_dispatches(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
+    TimingPair t_10b = benchmark_dispatches_timed(queue, 5, 100, ^(id<MTLComputeCommandEncoder> e) {
         [e setComputePipelineState:pso10b];
         [e setBuffer:bTp offset:0 atIndex:0]; [e setBuffer:bTs offset:0 atIndex:1];
         [e setBuffer:bX  offset:0 atIndex:2]; [e setBuffer:bZ  offset:0 atIndex:3];
@@ -361,21 +473,695 @@ void run_ab_lm_head_gate(id<MTLDevice> device, id<MTLCommandQueue> queue, std::m
     });
 
     const LmHeadByteSummary bs = compute_lm_head_byte_summary(V, D, M, r);
-    std::printf("M1_CI_AB|hook=lm_head_gate|variant=c10a_svd_q4|V=%u|bytes=%llu|us=%.2f|svd_gate_min=0.85\n",
-                V, static_cast<unsigned long long>(bs.v10a_total_bytes), us_10a);
-    std::printf("M1_CI_AB|hook=lm_head_gate|variant=c10b_ternary_exp010|V=%u|bytes=%llu|us=%.2f|svd_gate_min=none\n",
-                V, static_cast<unsigned long long>(bs.v10b_total_bytes), us_10b);
+    const double eff_10a = t_10a.effective_us();
+    const double eff_10b = t_10b.effective_us();
+    const double gbs_10a = (eff_10a > 0.0) ? ((static_cast<double>(bs.v10a_total_bytes) / 1e9) / (eff_10a * 1e-6)) : 0.0;
+    const double gbs_10b = (eff_10b > 0.0) ? ((static_cast<double>(bs.v10b_total_bytes) / 1e9) / (eff_10b * 1e-6)) : 0.0;
+    if (emit_text) {
+        std::printf("M1_CI_AB|hook=lm_head_gate|variant=c10a_svd_q4|V=%u|bytes=%llu|us=%.2f|svd_gate_min=0.85\n",
+                    V, static_cast<unsigned long long>(bs.v10a_total_bytes), eff_10a);
+        std::printf("M1_CI_AB|hook=lm_head_gate|variant=c10b_ternary_exp010|V=%u|bytes=%llu|us=%.2f|svd_gate_min=none\n",
+                    V, static_cast<unsigned long long>(bs.v10b_total_bytes), eff_10b);
+    }
+    return {
+        {"lm_head_gate", "c10a_svd_q4",         "V", std::to_string(V), bs.v10a_total_bytes, t_10a.gpu_us, t_10a.wall_us, eff_10a, gbs_10a, "0.85"},
+        {"lm_head_gate", "c10b_ternary_exp010", "V", std::to_string(V), bs.v10b_total_bytes, t_10b.gpu_us, t_10b.wall_us, eff_10b, gbs_10b, "none"}
+    };
 }
+
+void print_ab_json(const std::string& device_name, const std::vector<AbEntry>& entries) {
+    std::printf("{\n  \"status\": \"MEASURED_METAL\",\n  \"device\": \"%s\",\n  \"results\": [\n",
+                json_escape(device_name).c_str());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        const auto& e = entries[i];
+        std::printf("    {\"hook\": \"%s\", \"variant\": \"%s\", \"%s\": \"%s\", "
+                    "\"bytes\": %llu, \"gpu_us\": %.3f, \"wall_us\": %.3f, \"us\": %.3f, \"gbs\": %.3f",
+                    json_escape(e.hook).c_str(), json_escape(e.variant).c_str(),
+                    json_escape(e.extra_key).c_str(), json_escape(e.extra_val).c_str(),
+                    static_cast<unsigned long long>(e.bytes), e.gpu_us, e.wall_us, e.us, e.gbs);
+        if (!e.svd_gate_min.empty()) {
+            std::printf(", \"svd_gate_min\": \"%s\"", json_escape(e.svd_gate_min).c_str());
+        }
+        std::printf("}%s\n", (i + 1u < entries.size()) ? "," : "");
+    }
+    std::printf("  ]\n}\n");
+}
+
+// =============================================================================
+// Single-Command-Buffer Fused 1-Layer Decode + LM Head Harness (--bench-layer)
+//   Wires all 7 .metal shaders into ONE zero-CPU-sync MTLCommandBuffer per step:
+//     1. Pre-attention rmsnorm_f16_f32
+//     2. #9/#11 Absorbed Quantized-Latent MLA (q_proj -> mla_absorb_q_f16 ->
+//        mla_latent_decode_{q4|mxfp4|q8} or #9 fp16 split -> reduce ->
+//        mla_project_v_f16 -> o_proj)
+//     3. Post-attention rmsnorm_f16_f32 + residual
+//     4. #5 Clamped Adaptive Top-K MoE (zero-CPU-sync active_k_ptr, shared
+//        expert + routed gate_up_silu + down_proj + moe_weighted_reduce_f16)
+//     5. Final rmsnorm_f16_f32 + #10a / #10b / Q4 LM head
+//   Records MTLSharedEvent signal per step and GPUStartTime/GPUEndTime timestamps.
+// =============================================================================
+struct BenchLayerConfig {
+    uint32_t ctx = 4096u;
+    std::string kv_fmt = "q4";   // fp16 | q8 | q4 | mxfp4
+    std::string lm_mode = "10a"; // 10a | 10b | q4
+    uint32_t active_k = 3u;      // 1..6
+    int iters = 20;
+    int warmup = 5;
+    bool json = false;
+};
+
+int run_bench_layer(id<MTLDevice> device, id<MTLCommandQueue> queue, const BenchLayerConfig& cfg) {
+    // Validate flags
+    if (cfg.kv_fmt != "fp16" && cfg.kv_fmt != "q8" && cfg.kv_fmt != "q4" && cfg.kv_fmt != "mxfp4") {
+        std::fprintf(stderr, "ERROR: --kv-fmt must be one of fp16|q8|q4|mxfp4 (got '%s')\n", cfg.kv_fmt.c_str());
+        return 1;
+    }
+    if (cfg.lm_mode != "10a" && cfg.lm_mode != "10b" && cfg.lm_mode != "q4") {
+        std::fprintf(stderr, "ERROR: --lm-mode must be one of 10a|10b|q4 (got '%s')\n", cfg.lm_mode.c_str());
+        return 1;
+    }
+    const uint32_t active_k = std::max(1u, std::min(6u, cfg.active_k));
+    const uint32_t T = std::max(1u, cfg.ctx);
+
+    // Compile all 7 Apple7 Metal shader libraries
+    id<MTLLibrary> libQ4    = compile_library(device, "q4_gemv_apple7.metal");
+    id<MTLLibrary> libOps   = compile_library(device, "decode_ops_apple7.metal");
+    id<MTLLibrary> libMla9  = compile_library(device, "mla_absorbed_apple7.metal");
+    id<MTLLibrary> libMla11 = compile_library(device, "mla_quant_latent_apple7.metal");
+    id<MTLLibrary> libLm    = compile_library(device, "two_stage_lm_head_apple7.metal");
+    // Also verify ternary & mxfp4 libraries compile cleanly in the fused harness
+    id<MTLLibrary> libTern  = compile_library(device, "ternary_gemv_apple7.metal");
+    id<MTLLibrary> libMx    = compile_library(device, "mxfp4_gemv_apple7.metal");
+    (void)libTern; (void)libMx;
+
+    id<MTLComputePipelineState> psoRms        = make_pipeline(device, libOps,   "rmsnorm_f16_f32");
+    id<MTLComputePipelineState> psoSilu       = make_pipeline(device, libOps,   "silu_mul_f16");
+    id<MTLComputePipelineState> psoMoeReduce  = make_pipeline(device, libOps,   "moe_weighted_reduce_f16");
+    id<MTLComputePipelineState> psoGemvQ4     = make_pipeline(device, libQ4,    "q4_g64_gemv_f16");
+    id<MTLComputePipelineState> psoMoeGateUp  = make_pipeline(device, libQ4,    "q4_g64_moe_gate_up_silu_f16");
+    id<MTLComputePipelineState> psoMoeDown    = make_pipeline(device, libQ4,    "q4_g64_moe_gemv_id_f16");
+    id<MTLComputePipelineState> psoMlaAbsorb  = make_pipeline(device, libMla9,  "mla_absorb_q_f16");
+    id<MTLComputePipelineState> psoMlaProjV   = make_pipeline(device, libMla9,  "mla_project_v_f16");
+    id<MTLComputePipelineState> psoMla9Split  = make_pipeline(device, libMla9,  "mla_latent_attn_split_f16");
+    id<MTLComputePipelineState> psoMla9Red    = make_pipeline(device, libMla9,  "mla_latent_attn_reduce_f16");
+    id<MTLComputePipelineState> psoMla11Q4    = make_pipeline(device, libMla11, "mla_latent_decode_q4g64_apple7");
+    id<MTLComputePipelineState> psoMla11Mx    = make_pipeline(device, libMla11, "mla_latent_decode_mxfp4g32_apple7");
+    id<MTLComputePipelineState> psoMla11Q8    = make_pipeline(device, libMla11, "mla_latent_decode_q8g64_apple7");
+    id<MTLComputePipelineState> psoMla11Red   = make_pipeline(device, libMla11, "mla_latent_split_reduce_apple7");
+    id<MTLComputePipelineState> pso10aU       = make_pipeline(device, libLm,    "lm_head_10a_stage1_u_q4g64");
+    id<MTLComputePipelineState> pso10aV       = make_pipeline(device, libLm,    "lm_head_10a_stage1_v_q4g64");
+    id<MTLComputePipelineState> pso10b        = make_pipeline(device, libLm,    "lm_head_10b_stage1_ternary_exp010");
+    id<MTLComputePipelineState> psoTopK       = make_pipeline(device, libLm,    "lm_head_coarse_tile_topk_pass1");
+    id<MTLComputePipelineState> psoStage2     = make_pipeline(device, libLm,    "lm_head_stage2_q4g64_indexed");
+
+    // DeepSeek-V2-Lite 16B-A2.4B single-layer + LM head dimensions
+    const uint32_t D = 2048u, H = 16u, dc = 512u, dr = 64u, dn = 128u, dv = 128u;
+    const uint32_t sh_inter = 2816u, moe_inter = 1408u, max_k = 6u, E_buf = 8u;
+    const uint32_t S = 16u;
+    const uint32_t V = 102400u, lm_r = 256u, lm_M = 2048u, tile_k = 32u;
+    const uint32_t num_tiles = (V + 1023u) / 1024u;
+    const uint32_t nb_d = D / 64u, nb_sh = sh_inter / 64u, nb_moe = moe_inter / 64u, nb_r = lm_r / 64u;
+
+    // Allocate & initialize activations + norms
+    std::vector<uint16_t> ones_h(D, f32_to_f16(1.0f));
+    std::vector<uint16_t> x_init(D, f32_to_f16(0.125f));
+    std::vector<float> x_lm_init(D, 0.125f);
+    id<MTLBuffer> bX        = [device newBufferWithBytes:x_init.data()    length:D * 2        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bNorm1    = [device newBufferWithLength:D * 2                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bNorm2    = [device newBufferWithLength:D * 2                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bNorm3    = [device newBufferWithLength:D * 2                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bRmsW     = [device newBufferWithBytes:ones_h.data()    length:D * 2        options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bXLm      = [device newBufferWithBytes:x_lm_init.data() length:D * 4        options:MTLResourceStorageModeShared];
+
+    // Attention weights (Q4_G64 for q_proj & o_proj; FP16 W_UK/W_UV)
+    std::vector<Q4G64Block> w_q(static_cast<size_t>(D) * nb_d);
+    std::vector<Q4G64Block> w_o(static_cast<size_t>(D) * nb_d);
+    fill_q4_blocks_fast(w_q, 101u);
+    fill_q4_blocks_fast(w_o, 102u);
+    std::vector<uint16_t> w_uk(static_cast<size_t>(H) * dn * dc, f32_to_f16(0.02f));
+    std::vector<uint16_t> w_uv(static_cast<size_t>(H) * dv * dc, f32_to_f16(0.02f));
+
+    id<MTLBuffer> bWq       = [device newBufferWithBytes:w_q.data()  length:w_q.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bWo       = [device newBufferWithBytes:w_o.data()  length:w_o.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bWuk      = [device newBufferWithBytes:w_uk.data() length:w_uk.size() * 2                 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bWuv      = [device newBufferWithBytes:w_uv.data() length:w_uv.size() * 2                 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bQn       = [device newBufferWithLength:static_cast<size_t>(H) * dn * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bQa       = [device newBufferWithLength:static_cast<size_t>(H) * dc * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bQr       = [device newBufferWithLength:static_cast<size_t>(H) * dr * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bPm       = [device newBufferWithLength:static_cast<size_t>(S) * H * 4  options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bPl       = [device newBufferWithLength:static_cast<size_t>(S) * H * 4  options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bPo       = [device newBufferWithLength:static_cast<size_t>(S) * H * dc * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bOl       = [device newBufferWithLength:static_cast<size_t>(H) * dc * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bAttnV    = [device newBufferWithLength:static_cast<size_t>(H) * dv * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bAttnOut  = [device newBufferWithLength:D * 2                           options:MTLResourceStorageModeShared];
+
+    // KV Cache buffer (format selected by --kv-fmt; k_pe strictly FP16)
+    std::vector<uint16_t> kpe_h(static_cast<size_t>(T) * dr, f32_to_f16(0.05f));
+    id<MTLBuffer> bKpe = [device newBufferWithBytes:kpe_h.data() length:kpe_h.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bCkv = nil;
+    uint64_t kv_bytes_per_layer = 0u;
+    if (cfg.kv_fmt == "q4") {
+        std::vector<Q4G64Block> ckv(static_cast<size_t>(T) * (dc / 64u));
+        fill_q4_blocks_fast(ckv, 201u);
+        bCkv = [device newBufferWithBytes:ckv.data() length:ckv.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+        kv_bytes_per_layer = static_cast<uint64_t>(T) * 416ull;
+    } else if (cfg.kv_fmt == "mxfp4") {
+        std::vector<Mxfp4Block32> ckv(static_cast<size_t>(T) * (dc / 32u));
+        fill_mxfp4_blocks_fast(ckv, 202u);
+        bCkv = [device newBufferWithBytes:ckv.data() length:ckv.size() * sizeof(Mxfp4Block32) options:MTLResourceStorageModeShared];
+        kv_bytes_per_layer = static_cast<uint64_t>(T) * 400ull;
+    } else if (cfg.kv_fmt == "q8") {
+        std::vector<Q8G64Block> ckv(static_cast<size_t>(T) * (dc / 64u));
+        fill_q8_g64_blocks_fast(ckv, 203u);
+        bCkv = [device newBufferWithBytes:ckv.data() length:ckv.size() * sizeof(Q8G64Block) options:MTLResourceStorageModeShared];
+        kv_bytes_per_layer = static_cast<uint64_t>(T) * 672ull;
+    } else {
+        std::vector<uint16_t> ckv(static_cast<size_t>(T) * dc, f32_to_f16(0.05f));
+        bCkv = [device newBufferWithBytes:ckv.data() length:ckv.size() * 2 options:MTLResourceStorageModeShared];
+        kv_bytes_per_layer = static_cast<uint64_t>(T) * 1152ull;
+    }
+
+    // Shared + Routed MoE weights (Q4_G64)
+    std::vector<Q4G64Block> sh_g(static_cast<size_t>(sh_inter) * nb_d);
+    std::vector<Q4G64Block> sh_u(static_cast<size_t>(sh_inter) * nb_d);
+    std::vector<Q4G64Block> sh_d(static_cast<size_t>(D) * nb_sh);
+    fill_q4_blocks_fast(sh_g, 301u); fill_q4_blocks_fast(sh_u, 302u); fill_q4_blocks_fast(sh_d, 303u);
+    std::vector<Q4G64Block> moe_g(static_cast<size_t>(E_buf) * moe_inter * nb_d);
+    std::vector<Q4G64Block> moe_u(static_cast<size_t>(E_buf) * moe_inter * nb_d);
+    std::vector<Q4G64Block> moe_d(static_cast<size_t>(E_buf) * D * nb_moe);
+    fill_q4_blocks_fast(moe_g, 401u); fill_q4_blocks_fast(moe_u, 402u); fill_q4_blocks_fast(moe_d, 403u);
+
+    uint32_t expert_ids[6] = {0u, 1u, 2u, 3u, 4u, 5u};
+    float expert_wts[6] = {0.35f, 0.25f, 0.15f, 0.10f, 0.08f, 0.07f};
+    uint32_t active_k_val = active_k;
+
+    id<MTLBuffer> bShG   = [device newBufferWithBytes:sh_g.data()  length:sh_g.size()  * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bShU   = [device newBufferWithBytes:sh_u.data()  length:sh_u.size()  * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bShD   = [device newBufferWithBytes:sh_d.data()  length:sh_d.size()  * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bMoeG  = [device newBufferWithBytes:moe_g.data() length:moe_g.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bMoeU  = [device newBufferWithBytes:moe_u.data() length:moe_u.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bMoeD  = [device newBufferWithBytes:moe_d.data() length:moe_d.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bIds   = [device newBufferWithBytes:expert_ids   length:sizeof(expert_ids)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bWts   = [device newBufferWithBytes:expert_wts   length:sizeof(expert_wts)   options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bAk    = [device newBufferWithBytes:&active_k_val length:sizeof(uint32_t)   options:MTLResourceStorageModeShared];
+
+    id<MTLBuffer> bShGateBuf = [device newBufferWithLength:sh_inter * 2                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bShUpBuf   = [device newBufferWithLength:sh_inter * 2                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bShActBuf  = [device newBufferWithLength:sh_inter * 2                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bShOut     = [device newBufferWithLength:D * 2                           options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bMoeH      = [device newBufferWithLength:static_cast<size_t>(max_k) * moe_inter * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bMoeDn     = [device newBufferWithLength:static_cast<size_t>(max_k) * D * 2         options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bMoeOut    = [device newBufferWithLength:D * 2                           options:MTLResourceStorageModeShared];
+
+    // LM Head buffers (#10a / #10b / dense Q4)
+    std::vector<Q4G64Block> lm_w_q4(static_cast<size_t>(V) * nb_d);
+    fill_q4_blocks_fast(lm_w_q4, 501u);
+    id<MTLBuffer> bLmW = [device newBufferWithBytes:lm_w_q4.data() length:lm_w_q4.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bLmU = nil, bLmV = nil, bLmTp = nil, bLmTs = nil;
+    id<MTLBuffer> bLmH = [device newBufferWithLength:lm_r * 4                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bLmZ = [device newBufferWithLength:static_cast<size_t>(V) * 4            options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bCandVals = [device newBufferWithLength:static_cast<size_t>(num_tiles) * tile_k * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bCandIds  = [device newBufferWithLength:static_cast<size_t>(num_tiles) * tile_k * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bLmS2     = [device newBufferWithLength:static_cast<size_t>(lm_M) * 4    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bLmDenseY = [device newBufferWithLength:static_cast<size_t>(V) * 2       options:MTLResourceStorageModeShared];
+
+    const uint32_t k_pad = ((D + 159u) / 160u) * 160u;
+    const uint32_t groups_per_row = k_pad / 160u;
+    if (cfg.lm_mode == "10a") {
+        std::vector<Q4G64Block> lm_u(static_cast<size_t>(lm_r) * nb_d);
+        std::vector<Q4G64Block> lm_v(static_cast<size_t>(V) * nb_r);
+        fill_q4_blocks_fast(lm_u, 502u); fill_q4_blocks_fast(lm_v, 503u);
+        bLmU = [device newBufferWithBytes:lm_u.data() length:lm_u.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+        bLmV = [device newBufferWithBytes:lm_v.data() length:lm_v.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+    } else if (cfg.lm_mode == "10b") {
+        std::vector<uint8_t> tp(static_cast<size_t>(V) * (k_pad / 5u), 121u);
+        std::vector<uint16_t> ts(static_cast<size_t>(V) * groups_per_row, f32_to_f16(0.05f));
+        bLmTp = [device newBufferWithBytes:tp.data() length:tp.size()     options:MTLResourceStorageModeShared];
+        bLmTs = [device newBufferWithBytes:ts.data() length:ts.size() * 2 options:MTLResourceStorageModeShared];
+    }
+
+    // Kernel parameter structs
+    RmsNormParams rms_no_res{D, 1e-6f, 0u, 0u};
+    RmsNormParams rms_with_res{D, 1e-6f, 1u, 0u};
+    GemvParams gp_d_d{D, D, nb_d, 0u};
+    GemvParams gp_sh_up{sh_inter, D, nb_d, 0u};
+    GemvParams gp_sh_dn{D, sh_inter, nb_sh, 0u};
+    GemvParams gp_lm_dense{V, D, nb_d, 0u};
+    MlaParams mla_p{H, dc, dr, dn, dv, T, T, S, 1.0f / std::sqrt(192.0f), 0u, 0u, 0u};
+    MLALatentQuantParams mla11_p{T, S, 1.0f / std::sqrt(192.0f), 0u};
+    MoeGemvParams moe_gu_p{moe_inter, D, nb_d, max_k, 0u, 0u, 0u, 0u};
+    MoeGemvParams moe_dn_p{D, moe_inter, nb_moe, max_k, 1u, 0u, 0u, 0u};
+    MoeReduceParams moe_red_p{D, max_k, 1u, 0u};
+    LmHeadQ4Params lm_pu{lm_r, D, nb_d, 0u};
+    LmHeadQ4Params lm_pv{V, lm_r, nb_r, 0u};
+    LmHeadTernaryParams lm_pt{V, D, k_pad, groups_per_row};
+    LmHeadTopKTileParams lm_tk{V, tile_k, 0u, 0u};
+    LmHeadStage2Params lm_ps2{lm_M, D, nb_d, 0u};
+
+    // Exact byte accounting for 1 layer + LM head
+    const uint64_t attn_weight_bytes = 2ull * static_cast<uint64_t>(D) * nb_d * sizeof(Q4G64Block)
+                                     + 2ull * static_cast<uint64_t>(H) * dn * dc * 2ull;
+    const uint64_t sh_weight_bytes   = (2ull * sh_inter * nb_d + static_cast<uint64_t>(D) * nb_sh) * sizeof(Q4G64Block);
+    const uint64_t moe_weight_bytes  = static_cast<uint64_t>(active_k) *
+                                       (2ull * moe_inter * nb_d + static_cast<uint64_t>(D) * nb_moe) * sizeof(Q4G64Block);
+    const uint64_t layer_bytes       = attn_weight_bytes + kv_bytes_per_layer + sh_weight_bytes + moe_weight_bytes;
+    const LmHeadByteSummary lm_bs    = compute_lm_head_byte_summary(V, D, lm_M, lm_r);
+    const uint64_t lm_bytes          = (cfg.lm_mode == "10a") ? lm_bs.v10a_total_bytes
+                                     : (cfg.lm_mode == "10b") ? lm_bs.v10b_total_bytes
+                                     : (static_cast<uint64_t>(V) * nb_d * sizeof(Q4G64Block));
+    const uint64_t bytes_per_step    = layer_bytes + lm_bytes;
+
+    uint32_t dispatches_per_cb = 0u;
+    auto encode_step = [&](id<MTLComputeCommandEncoder> e) {
+        uint32_t dc_cnt = 0u;
+        // 1. Pre-attention RMSNorm
+        [e setComputePipelineState:psoRms];
+        [e setBuffer:bX offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
+        [e setBuffer:bRmsW offset:0 atIndex:2]; [e setBuffer:bNorm1 offset:0 atIndex:3];
+        [e setBytes:&rms_no_res length:sizeof(rms_no_res) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ++dc_cnt;
+
+        // 2. #9/#11 Absorbed Quantized-Latent MLA
+        [e setComputePipelineState:psoGemvQ4];
+        [e setBuffer:bWq offset:0 atIndex:0]; [e setBuffer:bNorm1 offset:0 atIndex:1];
+        [e setBuffer:bQn offset:0 atIndex:2]; [e setBytes:&gp_d_d length:sizeof(gp_d_d) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoMlaAbsorb];
+        [e setBuffer:bQn offset:0 atIndex:0]; [e setBuffer:bWuk offset:0 atIndex:1];
+        [e setBuffer:bQa offset:0 atIndex:2]; [e setBytes:&mla_p length:sizeof(mla_p) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((dc + 3u) / 4u, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ++dc_cnt;
+
+        if (cfg.kv_fmt == "fp16") {
+            [e setComputePipelineState:psoMla9Split];
+            [e setBuffer:bQa offset:0 atIndex:0];  [e setBuffer:bQr offset:0 atIndex:1];
+            [e setBuffer:bCkv offset:0 atIndex:2]; [e setBuffer:bKpe offset:0 atIndex:3];
+            [e setBuffer:bPm offset:0 atIndex:4];  [e setBuffer:bPl offset:0 atIndex:5];
+            [e setBuffer:bPo offset:0 atIndex:6];  [e setBytes:&mla_p length:sizeof(mla_p) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(H, S, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:psoMla9Red];
+            [e setBuffer:bPm offset:0 atIndex:0]; [e setBuffer:bPl offset:0 atIndex:1];
+            [e setBuffer:bPo offset:0 atIndex:2]; [e setBuffer:bOl offset:0 atIndex:3];
+            [e setBytes:&mla_p length:sizeof(mla_p) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+        } else {
+            id<MTLComputePipelineState> psoSplit = (cfg.kv_fmt == "q4") ? psoMla11Q4
+                                                 : (cfg.kv_fmt == "mxfp4") ? psoMla11Mx : psoMla11Q8;
+            [e setComputePipelineState:psoSplit];
+            [e setBuffer:bQa offset:0 atIndex:0];  [e setBuffer:bQr offset:0 atIndex:1];
+            [e setBuffer:bCkv offset:0 atIndex:2]; [e setBuffer:bKpe offset:0 atIndex:3];
+            [e setBuffer:bPm offset:0 atIndex:4];  [e setBuffer:bPl offset:0 atIndex:5];
+            [e setBuffer:bPo offset:0 atIndex:6];  [e setBytes:&mla11_p length:sizeof(mla11_p) atIndex:7];
+            [e dispatchThreadgroups:MTLSizeMake(S, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:psoMla11Red];
+            [e setBuffer:bPm offset:0 atIndex:0]; [e setBuffer:bPl offset:0 atIndex:1];
+            [e setBuffer:bPo offset:0 atIndex:2]; [e setBuffer:bOl offset:0 atIndex:3];
+            [e setBytes:&mla11_p length:sizeof(mla11_p) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake(H, 1, 1) threadsPerThreadgroup:MTLSizeMake(512, 1, 1)];
+            ++dc_cnt;
+        }
+
+        [e setComputePipelineState:psoMlaProjV];
+        [e setBuffer:bOl offset:0 atIndex:0];    [e setBuffer:bWuv offset:0 atIndex:1];
+        [e setBuffer:bAttnV offset:0 atIndex:2]; [e setBytes:&mla_p length:sizeof(mla_p) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((dv + 3u) / 4u, H, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoGemvQ4];
+        [e setBuffer:bWo offset:0 atIndex:0];      [e setBuffer:bAttnV offset:0 atIndex:1];
+        [e setBuffer:bAttnOut offset:0 atIndex:2]; [e setBytes:&gp_d_d length:sizeof(gp_d_d) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        // 3. Post-attention RMSNorm + Residual
+        [e setComputePipelineState:psoRms];
+        [e setBuffer:bX offset:0 atIndex:0];     [e setBuffer:bAttnOut offset:0 atIndex:1];
+        [e setBuffer:bRmsW offset:0 atIndex:2];  [e setBuffer:bNorm2 offset:0 atIndex:3];
+        [e setBytes:&rms_with_res length:sizeof(rms_with_res) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ++dc_cnt;
+
+        // 4. #5 Clamped Adaptive Top-K MoE (Shared Expert + Routed Experts)
+        [e setComputePipelineState:psoGemvQ4];
+        [e setBuffer:bShG offset:0 atIndex:0];       [e setBuffer:bNorm2 offset:0 atIndex:1];
+        [e setBuffer:bShGateBuf offset:0 atIndex:2]; [e setBytes:&gp_sh_up length:sizeof(gp_sh_up) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((sh_inter + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoGemvQ4];
+        [e setBuffer:bShU offset:0 atIndex:0];     [e setBuffer:bNorm2 offset:0 atIndex:1];
+        [e setBuffer:bShUpBuf offset:0 atIndex:2]; [e setBytes:&gp_sh_up length:sizeof(gp_sh_up) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((sh_inter + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoSilu];
+        [e setBuffer:bShGateBuf offset:0 atIndex:0]; [e setBuffer:bShUpBuf offset:0 atIndex:1];
+        [e setBuffer:bShActBuf offset:0 atIndex:2];  [e setBytes:&sh_inter length:sizeof(sh_inter) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((sh_inter + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoGemvQ4];
+        [e setBuffer:bShD offset:0 atIndex:0];   [e setBuffer:bShActBuf offset:0 atIndex:1];
+        [e setBuffer:bShOut offset:0 atIndex:2]; [e setBytes:&gp_sh_dn length:sizeof(gp_sh_dn) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoMoeGateUp];
+        [e setBuffer:bMoeG offset:0 atIndex:0]; [e setBuffer:bMoeU offset:0 atIndex:1];
+        [e setBuffer:bNorm2 offset:0 atIndex:2]; [e setBuffer:bIds offset:0 atIndex:3];
+        [e setBuffer:bMoeH offset:0 atIndex:4]; [e setBytes:&moe_gu_p length:sizeof(moe_gu_p) atIndex:5];
+        [e setBuffer:bAk offset:0 atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake((moe_inter + 15u) / 16u, max_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoMoeDown];
+        [e setBuffer:bMoeD offset:0 atIndex:0]; [e setBuffer:bMoeH offset:0 atIndex:1];
+        [e setBuffer:bIds offset:0 atIndex:2];  [e setBuffer:bWts offset:0 atIndex:3];
+        [e setBuffer:bMoeDn offset:0 atIndex:4]; [e setBytes:&moe_dn_p length:sizeof(moe_dn_p) atIndex:5];
+        [e setBuffer:bAk offset:0 atIndex:6];
+        [e dispatchThreadgroups:MTLSizeMake((D + 15u) / 16u, max_k, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        ++dc_cnt;
+
+        [e setComputePipelineState:psoMoeReduce];
+        [e setBuffer:bMoeDn offset:0 atIndex:0]; [e setBuffer:bWts offset:0 atIndex:1];
+        [e setBuffer:bShOut offset:0 atIndex:2]; [e setBuffer:bMoeOut offset:0 atIndex:3];
+        [e setBytes:&moe_red_p length:sizeof(moe_red_p) atIndex:4];
+        [e setBuffer:bAk offset:0 atIndex:5];
+        [e dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ++dc_cnt;
+
+        // 5. Final RMSNorm + Residual + LM Head (#10a / #10b / Q4)
+        [e setComputePipelineState:psoRms];
+        [e setBuffer:bX offset:0 atIndex:0];      [e setBuffer:bMoeOut offset:0 atIndex:1];
+        [e setBuffer:bRmsW offset:0 atIndex:2];   [e setBuffer:bNorm3 offset:0 atIndex:3];
+        [e setBytes:&rms_with_res length:sizeof(rms_with_res) atIndex:4];
+        [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        ++dc_cnt;
+
+        if (cfg.lm_mode == "10a") {
+            [e setComputePipelineState:pso10aU];
+            [e setBuffer:bLmU offset:0 atIndex:0]; [e setBuffer:bXLm offset:0 atIndex:1];
+            [e setBuffer:bLmH offset:0 atIndex:2]; [e setBytes:&lm_pu length:sizeof(lm_pu) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((lm_r + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:pso10aV];
+            [e setBuffer:bLmV offset:0 atIndex:0]; [e setBuffer:bLmH offset:0 atIndex:1];
+            [e setBuffer:bLmZ offset:0 atIndex:2]; [e setBytes:&lm_pv length:sizeof(lm_pv) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:psoTopK];
+            [e setBuffer:bLmZ offset:0 atIndex:0];      [e setBuffer:bCandVals offset:0 atIndex:1];
+            [e setBuffer:bCandIds offset:0 atIndex:2];  [e setBytes:&lm_tk length:sizeof(lm_tk) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:psoStage2];
+            [e setBuffer:bLmW offset:0 atIndex:0];     [e setBuffer:bXLm offset:0 atIndex:1];
+            [e setBuffer:bCandIds offset:0 atIndex:2]; [e setBuffer:bLmS2 offset:0 atIndex:3];
+            [e setBytes:&lm_ps2 length:sizeof(lm_ps2) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((lm_M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+        } else if (cfg.lm_mode == "10b") {
+            [e setComputePipelineState:pso10b];
+            [e setBuffer:bLmTp offset:0 atIndex:0]; [e setBuffer:bLmTs offset:0 atIndex:1];
+            [e setBuffer:bXLm offset:0 atIndex:2];  [e setBuffer:bLmZ offset:0 atIndex:3];
+            [e setBytes:&lm_pt length:sizeof(lm_pt) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((V + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:psoTopK];
+            [e setBuffer:bLmZ offset:0 atIndex:0];      [e setBuffer:bCandVals offset:0 atIndex:1];
+            [e setBuffer:bCandIds offset:0 atIndex:2];  [e setBytes:&lm_tk length:sizeof(lm_tk) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake(num_tiles, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+
+            [e setComputePipelineState:psoStage2];
+            [e setBuffer:bLmW offset:0 atIndex:0];     [e setBuffer:bXLm offset:0 atIndex:1];
+            [e setBuffer:bCandIds offset:0 atIndex:2]; [e setBuffer:bLmS2 offset:0 atIndex:3];
+            [e setBytes:&lm_ps2 length:sizeof(lm_ps2) atIndex:4];
+            [e dispatchThreadgroups:MTLSizeMake((lm_M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            ++dc_cnt;
+        } else {
+            [e setComputePipelineState:psoGemvQ4];
+            [e setBuffer:bLmW offset:0 atIndex:0];      [e setBuffer:bNorm3 offset:0 atIndex:1];
+            [e setBuffer:bLmDenseY offset:0 atIndex:2]; [e setBytes:&gp_lm_dense length:sizeof(gp_lm_dense) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((V + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            ++dc_cnt;
+        }
+        dispatches_per_cb = dc_cnt;
+    };
+
+    id<MTLSharedEvent> stepEvent = [device newSharedEvent];
+    uint64_t eventVal = 0u;
+
+    for (int w = 0; w < cfg.warmup; ++w) {
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_step(enc);
+            [enc endEncoding];
+            [cb encodeSignalEvent:stepEvent value:++eventVal];
+            [cb commit];
+            [cb waitUntilCompleted];
+        }
+    }
+
+    std::vector<double> gpu_samples;
+    std::vector<double> wall_samples;
+    gpu_samples.reserve(static_cast<size_t>(cfg.iters));
+    wall_samples.reserve(static_cast<size_t>(cfg.iters));
+
+    for (int it = 0; it < cfg.iters; ++it) {
+        @autoreleasepool {
+            auto t0 = std::chrono::steady_clock::now();
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            if (it > 0) {
+                [cb encodeWaitForEvent:stepEvent value:eventVal];
+            }
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            encode_step(enc);
+            [enc endEncoding];
+            [cb encodeSignalEvent:stepEvent value:++eventVal];
+            [cb commit];
+            [cb waitUntilCompleted];
+            auto t1 = std::chrono::steady_clock::now();
+
+            const double w_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
+            wall_samples.push_back(w_us);
+            const double gs = cb.GPUStartTime;
+            const double ge = cb.GPUEndTime;
+            gpu_samples.push_back((gs > 0.0 && ge > gs) ? ((ge - gs) * 1e6) : 0.0);
+        }
+    }
+
+    const double gpu_us_med  = compute_median(gpu_samples);
+    const double wall_us_med = compute_median(wall_samples);
+    const double eff_us      = (gpu_us_med > 0.0) ? gpu_us_med : wall_us_med;
+    const double eff_gbs     = (eff_us > 0.0) ? ((static_cast<double>(bytes_per_step) / 1e9) / (eff_us * 1e-6)) : 0.0;
+    const uint64_t full_27l_bytes = 27ull * layer_bytes + lm_bytes;
+    const double projected_27l_tok_s = (eff_gbs > 0.0)
+        ? ((eff_gbs * 1e9) / static_cast<double>(full_27l_bytes))
+        : 0.0;
+    const std::string dev_name([[device name] UTF8String]);
+
+    if (cfg.json) {
+        std::printf("{\n"
+                    "  \"status\": \"MEASURED_METAL\",\n"
+                    "  \"device\": \"%s\",\n"
+                    "  \"ctx\": %u,\n"
+                    "  \"kv_fmt\": \"%s\",\n"
+                    "  \"lm_mode\": \"%s\",\n"
+                    "  \"active_k\": %u,\n"
+                    "  \"dispatches_per_cb\": %u,\n"
+                    "  \"bytes_per_step\": %llu,\n"
+                    "  \"gpu_us_median\": %.3f,\n"
+                    "  \"wall_us_median\": %.3f,\n"
+                    "  \"effective_gbs\": %.3f,\n"
+                    "  \"projected_27l_tok_s\": %.3f\n"
+                    "}\n",
+                    json_escape(dev_name).c_str(), T, cfg.kv_fmt.c_str(), cfg.lm_mode.c_str(),
+                    active_k, dispatches_per_cb, static_cast<unsigned long long>(bytes_per_step),
+                    gpu_us_med, wall_us_med, eff_gbs, projected_27l_tok_s);
+    } else {
+        std::printf("M1_BENCH_LAYER|device=%s|ctx=%u|kv_fmt=%s|lm_mode=%s|active_k=%u|dispatches=%u|"
+                    "bytes=%llu|gpu_us=%.2f|wall_us=%.2f|gbs=%.2f|proj_27l_tok_s=%.2f\n",
+                    dev_name.c_str(), T, cfg.kv_fmt.c_str(), cfg.lm_mode.c_str(), active_k,
+                    dispatches_per_cb, static_cast<unsigned long long>(bytes_per_step),
+                    gpu_us_med, wall_us_med, eff_gbs, projected_27l_tok_s);
+    }
+    return 0;
+}
+
+// =============================================================================
+// Real MLX .safetensors Weight-Slice GPU Parity & Timing (--load-safetensors)
+// =============================================================================
+int run_load_safetensors_gpu(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                             const std::string& path, const std::string& requested_prefix,
+                             bool emit_json) {
+    ModelConfigInfo mcfg;
+    std::string cfg_err;
+    const bool has_cfg = load_model_config(path, mcfg, cfg_err);
+
+    SafetensorsArchive archive;
+    std::string err;
+    if (!archive.open(path, err)) {
+        std::fprintf(stderr, "ERROR: safetensors open failed: %s\n", err.c_str());
+        return 1;
+    }
+
+    std::string prefix = requested_prefix;
+    if (prefix.empty()) {
+        if (!archive.find_first_mlx_q4_prefix(prefix)) {
+            std::fprintf(stderr, "ERROR: no MLX Q4_G64 linear layer found in %s\n", path.c_str());
+            return 1;
+        }
+    }
+
+    MlxQ4Layer layer;
+    if (!load_mlx_q4_g64_layer(archive, prefix, layer, err)) {
+        std::fprintf(stderr, "ERROR: failed to load MLX Q4_G64 layer '%s': %s\n", prefix.c_str(), err.c_str());
+        return 1;
+    }
+
+    std::mt19937 rng(20261223u);
+    auto xf = rand_normal(rng, layer.K, 0.25f);
+    auto xh = vec_f32_to_f16(xf);
+
+    std::vector<uint16_t> y_cpu(layer.N, 0u);
+    sim_q4_g64_gemv_f16(layer.blocks.data(), xh.data(), y_cpu.data(), layer.N, layer.K);
+
+    id<MTLLibrary> libQ4 = compile_library(device, "q4_gemv_apple7.metal");
+    id<MTLComputePipelineState> psoQ4 = make_pipeline(device, libQ4, "q4_g64_gemv_f16");
+
+    id<MTLBuffer> bW = [device newBufferWithBytes:layer.blocks.data()
+                                           length:layer.blocks.size() * sizeof(Q4G64Block)
+                                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bX = [device newBufferWithBytes:xh.data() length:xh.size() * 2 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bY = [device newBufferWithLength:layer.N * 2 options:MTLResourceStorageModeShared];
+
+    GemvParams gp{layer.N, layer.K, layer.K / 64u, 0u};
+    TimingPair tm = benchmark_dispatches_timed(queue, 3, 20, ^(id<MTLComputeCommandEncoder> e) {
+        [e setComputePipelineState:psoQ4];
+        [e setBuffer:bW offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
+        [e setBuffer:bY offset:0 atIndex:2]; [e setBytes:&gp length:sizeof(gp) atIndex:3];
+        [e dispatchThreadgroups:MTLSizeMake((layer.N + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+    });
+
+    const uint16_t* y_gpu = static_cast<const uint16_t*>([bY contents]);
+    double max_abs = 0.0, dot = 0.0, n_cpu = 0.0, n_gpu = 0.0;
+    for (uint32_t i = 0; i < layer.N; ++i) {
+        const double c = static_cast<double>(f16_to_f32(y_cpu[i]));
+        const double g = static_cast<double>(f16_to_f32(y_gpu[i]));
+        max_abs = std::max(max_abs, std::fabs(c - g));
+        dot   += c * g;
+        n_cpu += c * c;
+        n_gpu += g * g;
+    }
+    const double cos_sim = (n_cpu > 0.0 && n_gpu > 0.0) ? (dot / (std::sqrt(n_cpu) * std::sqrt(n_gpu))) : 1.0;
+    const double eff_us  = tm.effective_us();
+    const uint64_t bytes = layer.blocks.size() * sizeof(Q4G64Block);
+    const double gbs     = (eff_us > 0.0) ? ((static_cast<double>(bytes) / 1e9) / (eff_us * 1e-6)) : 0.0;
+    const bool pass      = (max_abs <= 1e-2 && cos_sim >= 0.9999);
+    const std::string dev_name([[device name] UTF8String]);
+
+    if (emit_json) {
+        std::printf("{\n"
+                    "  \"status\": \"%s\",\n"
+                    "  \"device\": \"%s\",\n"
+                    "  \"path\": \"%s\",\n"
+                    "  \"model_type\": \"%s\",\n"
+                    "  \"tensors\": %zu,\n"
+                    "  \"shards\": %zu,\n"
+                    "  \"layer_prefix\": \"%s\",\n"
+                    "  \"N\": %u,\n"
+                    "  \"K\": %u,\n"
+                    "  \"packed_bytes\": %llu,\n"
+                    "  \"max_abs_err\": %.6g,\n"
+                    "  \"cos_sim\": %.8f,\n"
+                    "  \"gpu_us\": %.3f,\n"
+                    "  \"wall_us\": %.3f,\n"
+                    "  \"effective_gbs\": %.3f\n"
+                    "}\n",
+                    pass ? "PASS" : "FAIL",
+                    json_escape(dev_name).c_str(), json_escape(path).c_str(),
+                    json_escape(has_cfg ? mcfg.model_type : "unknown").c_str(),
+                    archive.tensor_count(), archive.shard_count(),
+                    json_escape(layer.prefix).c_str(), layer.N, layer.K,
+                    static_cast<unsigned long long>(bytes), max_abs, cos_sim,
+                    tm.gpu_us, tm.wall_us, gbs);
+    } else {
+        std::printf("M1_SAFETENSORS|status=%s|device=%s|prefix=%s|shape=%ux%u|packed_bytes=%llu|"
+                    "max_abs_err=%.3e|cos_sim=%.6f|gpu_us=%.2f|wall_us=%.2f|gbs=%.2f\n",
+                    pass ? "PASS" : "FAIL", dev_name.c_str(), layer.prefix.c_str(),
+                    layer.N, layer.K, static_cast<unsigned long long>(bytes),
+                    max_abs, cos_sim, tm.gpu_us, tm.wall_us, gbs);
+    }
+    return pass ? 0 : 1;
+}
+
+} // namespace
 
 int main(int argc, const char* argv[]) {
     bool ab_ternary = false, ab_mla = false, ab_lm = false;
+    bool bench_layer = false;
+    bool emit_json = false;
+    BenchLayerConfig bl_cfg{};
+    std::string safetensors_path;
+    std::string layer_prefix;
+
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
-        if (arg == "--ab-ternary-vs-q4") ab_ternary = true;
-        else if (arg == "--ab-mla-kv")   ab_mla = true;
-        else if (arg == "--ab-lm-head-gate") ab_lm = true;
-        else if (arg == "--m1-ci-ab")    ab_ternary = ab_mla = ab_lm = true;
+        if (arg == "--ab-ternary-vs-q4")      ab_ternary = true;
+        else if (arg == "--ab-mla-kv")        ab_mla = true;
+        else if (arg == "--ab-lm-head-gate")  ab_lm = true;
+        else if (arg == "--m1-ci-ab")         ab_ternary = ab_mla = ab_lm = true;
+        else if (arg == "--bench-layer")      bench_layer = true;
+        else if (arg == "--json")             emit_json = true;
+        else if (arg == "--ctx" && i + 1 < argc)          bl_cfg.ctx = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (arg == "--kv-fmt" && i + 1 < argc)       bl_cfg.kv_fmt = argv[++i];
+        else if (arg == "--lm-mode" && i + 1 < argc)      bl_cfg.lm_mode = argv[++i];
+        else if (arg == "--active-k" && i + 1 < argc)     bl_cfg.active_k = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        else if (arg == "--iters" && i + 1 < argc)        bl_cfg.iters = std::atoi(argv[++i]);
+        else if (arg == "--warmup" && i + 1 < argc)       bl_cfg.warmup = std::atoi(argv[++i]);
+        else if (arg == "--load-safetensors" && i + 1 < argc) safetensors_path = argv[++i];
+        else if (arg == "--layer-prefix" && i + 1 < argc)     layer_prefix = argv[++i];
     }
+    bl_cfg.json = emit_json;
+
+    if (bench_layer) {
+        @autoreleasepool {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            if (!device) {
+                std::fprintf(stderr, "ERROR: No Metal device available.\n");
+                return 1;
+            }
+            id<MTLCommandQueue> queue = [device newCommandQueue];
+            return run_bench_layer(device, queue, bl_cfg);
+        }
+    }
+
+    if (!safetensors_path.empty()) {
+        @autoreleasepool {
+            id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+            if (!device) {
+                std::fprintf(stderr, "ERROR: No Metal device available.\n");
+                return 1;
+            }
+            id<MTLCommandQueue> queue = [device newCommandQueue];
+            return run_load_safetensors_gpu(device, queue, safetensors_path, layer_prefix, emit_json);
+        }
+    }
+
     if (ab_ternary || ab_mla || ab_lm) {
         @autoreleasepool {
             id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -385,9 +1171,22 @@ int main(int argc, const char* argv[]) {
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];
             std::mt19937 rng(20261223u);
-            if (ab_ternary) run_ab_ternary_vs_q4(device, queue, rng);
-            if (ab_mla)     run_ab_mla_kv(device, queue, rng);
-            if (ab_lm)      run_ab_lm_head_gate(device, queue, rng);
+            std::vector<AbEntry> all_entries;
+            if (ab_ternary) {
+                auto v = run_ab_ternary_vs_q4(device, queue, rng, !emit_json);
+                all_entries.insert(all_entries.end(), v.begin(), v.end());
+            }
+            if (ab_mla) {
+                auto v = run_ab_mla_kv(device, queue, rng, !emit_json);
+                all_entries.insert(all_entries.end(), v.begin(), v.end());
+            }
+            if (ab_lm) {
+                auto v = run_ab_lm_head_gate(device, queue, rng, !emit_json);
+                all_entries.insert(all_entries.end(), v.begin(), v.end());
+            }
+            if (emit_json) {
+                print_ab_json(std::string([[device name] UTF8String]), all_entries);
+            }
         }
         return 0;
     }

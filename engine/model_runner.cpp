@@ -16,6 +16,7 @@
 #include "q4_types.h"
 #include "cpu_ref_ops.hpp"
 #include "byte_ledger.hpp"
+#include "safetensors_loader.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -687,9 +688,118 @@ void print_cycle1_combined_stack() {
     }
 }
 
+
+int run_load_safetensors_cpu(const std::string& path, const std::string& requested_prefix) {
+    std::printf("====================================================================================================\n");
+    std::printf(" Apple7 M1 Engine — Real .safetensors / MLX Q4_G64 Weight-Slice Inspector & CPU Parity Check\n");
+    std::printf("====================================================================================================\n");
+    std::printf(" Path                : %s\n", path.c_str());
+
+    ModelConfigInfo mcfg;
+    std::string cfg_err;
+    if (load_model_config(path, mcfg, cfg_err)) {
+        std::printf(" config.json         : model_type=%s | hidden=%u | layers=%u | vocab=%u | heads=%u\n",
+                    mcfg.model_type.empty() ? "unknown" : mcfg.model_type.c_str(),
+                    mcfg.hidden_size, mcfg.num_hidden_layers, mcfg.vocab_size, mcfg.num_attention_heads);
+        std::printf("                       kv_lora_rank=%u | qk_rope_dim=%u | routed_experts=%u | top_k=%u | quant=%u-bit/g%u\n",
+                    mcfg.kv_lora_rank, mcfg.qk_rope_head_dim, mcfg.n_routed_experts,
+                    mcfg.num_experts_per_tok, mcfg.quant_bits, mcfg.quant_group_size);
+    } else {
+        std::printf(" config.json         : not present (%s)\n", cfg_err.c_str());
+    }
+
+    SafetensorsArchive archive;
+    std::string err;
+    if (!archive.open(path, err)) {
+        std::fprintf(stderr, "ERROR: failed to open safetensors archive: %s\n", err.c_str());
+        return 1;
+    }
+    std::printf(" Safetensors Index   : %zu tensors across %zu shard(s)\n",
+                archive.tensor_count(), archive.shard_count());
+
+    size_t shown = 0u;
+    for (const auto& kv : archive.tensors()) {
+        if (shown >= 8u) {
+            std::printf("   ... (%zu more tensors)\n", archive.tensor_count() - shown);
+            break;
+        }
+        const auto& ti = kv.second;
+        std::printf("   - %-46s | %-4s | shape=[", ti.name.c_str(), dtype_name(ti.dtype));
+        for (size_t d = 0; d < ti.shape.size(); ++d) {
+            std::printf("%s%llu", (d > 0u ? "," : ""), static_cast<unsigned long long>(ti.shape[d]));
+        }
+        std::printf("] | %llu B\n", static_cast<unsigned long long>(ti.nbytes()));
+        ++shown;
+    }
+
+    std::string prefix = requested_prefix;
+    if (prefix.empty()) {
+        if (!archive.find_first_mlx_q4_prefix(prefix)) {
+            std::fprintf(stderr, "ERROR: no MLX Q4_G64 linear layer (.weight U32 + .scales + .biases) found\n");
+            return 1;
+        }
+    }
+
+    MlxQ4Layer layer;
+    if (!load_mlx_q4_g64_layer(archive, prefix, layer, err)) {
+        std::fprintf(stderr, "ERROR: failed to load MLX Q4_G64 layer '%s': %s\n", prefix.c_str(), err.c_str());
+        return 1;
+    }
+
+    const uint64_t packed_bytes = static_cast<uint64_t>(layer.blocks.size()) * sizeof(Q4G64Block);
+    const double bpw = (static_cast<double>(packed_bytes) * 8.0) /
+                       (static_cast<double>(layer.N) * static_cast<double>(layer.K));
+
+    // CPU reference GEMV parity check (kernel-faithful FP16 sim vs naive FP32 dequant)
+    std::mt19937 rng(20261223u);
+    auto xf = rand_norm_vec(rng, layer.K, 0.25f);
+    auto xh = vec_f32_to_f16(xf);
+
+    std::vector<float> y_naive(layer.N, 0.0f);
+    std::vector<uint16_t> y_sim(layer.N, 0u);
+    ref_q4_g64_gemv_naive(layer.blocks.data(), xh.data(), y_naive.data(), layer.N, layer.K);
+    sim_q4_g64_gemv_f16(layer.blocks.data(), xh.data(), y_sim.data(), layer.N, layer.K);
+
+    double max_abs = 0.0, dot = 0.0, n_ref = 0.0, n_sim = 0.0;
+    for (uint32_t i = 0; i < layer.N; ++i) {
+        const double r = static_cast<double>(y_naive[i]);
+        const double s = static_cast<double>(f16_to_f32(y_sim[i]));
+        max_abs = std::max(max_abs, std::fabs(r - s));
+        dot   += r * s;
+        n_ref += r * r;
+        n_sim += s * s;
+    }
+    const double cos_sim = (n_ref > 0.0 && n_sim > 0.0) ? (dot / (std::sqrt(n_ref) * std::sqrt(n_sim))) : 1.0;
+    const bool ok = (max_abs <= 1e-2 && cos_sim >= 0.9999);
+
+    std::printf(" Loaded MLX Layer    : %s | shape=[%u x %u] | scales_dtype=%s\n",
+                layer.prefix.c_str(), layer.N, layer.K, dtype_name(layer.scales_dtype));
+    std::printf(" Byte Stats          : raw_file=%llu B | packed_Q4G64=%llu B | %.2f bpw\n",
+                static_cast<unsigned long long>(layer.raw_file_bytes),
+                static_cast<unsigned long long>(packed_bytes), bpw);
+    std::printf(" CPU GEMV Parity     : max_abs_err=%.3e | cos_sim=%.8f | status=%s\n",
+                max_abs, cos_sim, ok ? "CPU_VERIFIED" : "FAIL");
+    std::printf(" M1_TIMING=PENDING_M1\n");
+    return ok ? 0 : 1;
+}
+
 } // namespace
 
-int main() {
+int main(int argc, const char* argv[]) {
+    std::string safetensors_path;
+    std::string layer_prefix;
+    for (int i = 1; i < argc; ++i) {
+        std::string arg(argv[i]);
+        if (arg == "--load-safetensors" && i + 1 < argc) {
+            safetensors_path = argv[++i];
+        } else if (arg == "--layer-prefix" && i + 1 < argc) {
+            layer_prefix = argv[++i];
+        }
+    }
+    if (!safetensors_path.empty()) {
+        return run_load_safetensors_cpu(safetensors_path, layer_prefix);
+    }
+
     std::printf("====================================================================================================\n");
     std::printf(" Apple7 M1 Metal + CPU-Parity Decode Engine — End-to-End Runner & Auditable Byte Ledger\n");
     std::printf("====================================================================================================\n\n");
