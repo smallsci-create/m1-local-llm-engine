@@ -24,9 +24,10 @@ From-scratch Apple7 (M1, 8-core GPU, SIMDgroup width 32, <= 32 KB threadgroup me
   - `#11`: `k_pe` (64-dim) **strictly FP16**.
   - `#10a`: Hard M1 gate `SVD energy >= 85%` (else fall back to `#10b`).
 - `cpu_ref_ops.hpp`, `mla_ternary_ops.hpp`, `mxfp4_ops.hpp`, `two_stage_lm_head_ops.hpp`, `mla_quant_latent_ops.hpp` — FP32 reference & kernel-faithful CPU simulators.
-- `byte_ledger.hpp`, `model_runner.cpp` — End-to-end decode loop + auditable byte ledger (Modes 1–4, including fixed Mode 2 C3 non-ternary `kv_b` and Mode 4 Cycle 1 Combined Stack).
-- `cpu_ref_test.cpp` — 54-test CPU parity + AL-4 hard-ban verification suite (normal + ASan/UBSan).
-- `engine_host.mm` — Zero-Xcode macOS M1 Objective-C++ Metal verifier, microbenchmark runner, and mandatory M1 CI A/B hooks.
+- `safetensors_loader.hpp` — Zero-dependency C++17 `.safetensors` (single & sharded `model.safetensors.index.json`) + `config.json` inspector + MLX `Q4_G64` -> `Q4G64Block` weight-slice converter.
+- `byte_ledger.hpp`, `model_runner.cpp` — End-to-end decode loop + auditable byte ledger (Modes 1–4) + `--load-safetensors <dir_or_file> [--layer-prefix <p>]` CPU parity inspector.
+- `cpu_ref_test.cpp` — 59-test CPU parity, AL-4 hard-ban, safetensors/MLX loader, and JSON schema verification suite (normal + ASan/UBSan).
+- `engine_host.mm` — Zero-Xcode macOS M1 Objective-C++ Metal verifier, single-command-buffer fused 1-layer decode harness (`--bench-layer`), `--load-safetensors` GPU parity runner, and mandatory M1 CI A/B hooks (with `--json`).
 
 ## Build & Run
 
@@ -35,8 +36,8 @@ From-scratch Apple7 (M1, 8-core GPU, SIMDgroup width 32, <= 32 KB threadgroup me
 cd /workspace/engine
 make CXX=clang++ check-metal   # Static syntax check all 7 .metal shaders
 make CXX=clang++ check-host    # Static ObjC++ syntax check engine_host.mm
-make CXX=clang++ test          # Run 54/54 CPU reference & Cycle 1 guard tests
-make CXX=clang++ test-asan     # Run 54/54 tests under ASan + UBSan
+make CXX=clang++ test          # Run 59/59 CPU reference, Cycle 1 guard & safetensors tests
+make CXX=clang++ test-asan     # Run 59/59 tests under ASan + UBSan
 make CXX=clang++ run           # Run Modes 1/2/3/4 E2E decode + byte ledger
 ```
 
@@ -48,4 +49,9 @@ make m1-ci-ab                            # Run all mandatory Cycle 1 M1 CI A/B h
 ./engine_host --ab-ternary-vs-q4         # #1 Ternary vs Q4_G64 vs MXFP4_G32
 ./engine_host --ab-mla-kv                # #11 q4_g64 vs mxfp4_g32 vs q8_g64 vs #9 FP16
 ./engine_host --ab-lm-head-gate          # #10a SVD (>=85% gate) vs #10b Ternary + Q4 Stage-2
+./engine_host --m1-ci-ab --json          # All A/B hooks as one JSON object
+make m1-bench-layer                      # Single-CB fused 1-layer decode + LM head bench (--json)
+./engine_host --bench-layer --ctx 4096 --kv-fmt q4 --lm-mode 10a --active-k 3 --iters 20 --warmup 5 --json
+./engine_host --load-safetensors /path/to/mlx-model --json
+./model_runner --load-safetensors /path/to/mlx-model [--layer-prefix <prefix>]
 ```

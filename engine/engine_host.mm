@@ -153,6 +153,100 @@ void fill_q8_g64_blocks_fast(std::vector<Q8G64Block>& blocks, uint32_t seed) {
     }
 }
 
+void fill_q4_blocks_raw(Q4G64Block* blocks, size_t n, uint32_t seed) {
+    uint32_t s = seed ? seed : 0x9E3779B9u;
+    const uint16_t sc = f32_to_f16(0.03125f);
+    const uint16_t bi = f32_to_f16(-0.25f);
+    for (size_t i = 0; i < n; ++i) {
+        blocks[i].scale = sc;
+        blocks[i].bias  = bi;
+        for (int j = 0; j < 32; j += 4) {
+            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+            blocks[i].qs[j + 0] = static_cast<uint8_t>(s & 0xFFu);
+            blocks[i].qs[j + 1] = static_cast<uint8_t>((s >> 8u) & 0xFFu);
+            blocks[i].qs[j + 2] = static_cast<uint8_t>((s >> 16u) & 0xFFu);
+            blocks[i].qs[j + 3] = static_cast<uint8_t>((s >> 24u) & 0xFFu);
+        }
+    }
+}
+
+void fill_mxfp4_blocks_raw(Mxfp4Block32* blocks, size_t n, uint32_t seed) {
+    uint32_t s = seed ? seed : 0xA5A55A5Au;
+    for (size_t i = 0; i < n; ++i) {
+        blocks[i].e8m0 = 123u; // 2^-4 scale
+        for (int j = 0; j < 16; j += 4) {
+            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+            blocks[i].qs[j + 0] = static_cast<uint8_t>(s & 0xFFu);
+            blocks[i].qs[j + 1] = static_cast<uint8_t>((s >> 8u) & 0xFFu);
+            blocks[i].qs[j + 2] = static_cast<uint8_t>((s >> 16u) & 0xFFu);
+            blocks[i].qs[j + 3] = static_cast<uint8_t>((s >> 24u) & 0xFFu);
+        }
+    }
+}
+
+void fill_ternary_blocks_raw(TernaryBlock160* blocks, size_t n, uint32_t seed) {
+    uint32_t s = seed ? seed : 0x517CC1B7u;
+    const uint16_t sc = f32_to_f16(0.03125f);
+    for (size_t i = 0; i < n; ++i) {
+        blocks[i].scale = sc;
+        blocks[i].pad   = 0u;
+        for (int j = 0; j < 32; j += 4) {
+            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
+            blocks[i].qs[j + 0] = static_cast<uint8_t>((s & 0xFFu) % 243u);
+            blocks[i].qs[j + 1] = static_cast<uint8_t>(((s >> 8u) & 0xFFu) % 243u);
+            blocks[i].qs[j + 2] = static_cast<uint8_t>(((s >> 16u) & 0xFFu) % 243u);
+            blocks[i].qs[j + 3] = static_cast<uint8_t>(((s >> 24u) & 0xFFu) % 243u);
+        }
+    }
+}
+
+struct ParityCheckResult {
+    double   max_abs       = std::numeric_limits<double>::quiet_NaN();
+    double   rel_l2        = std::numeric_limits<double>::quiet_NaN();
+    uint32_t rows_checked  = 0u;
+    uint32_t rows_total    = 0u;
+    bool     has_nonfinite = false;
+    bool     ok            = false;
+};
+
+ParityCheckResult verify_fp16_output(
+    const uint16_t* gpu_f16, const uint16_t* cpu_f16, uint32_t M,
+    double atol = 1e-2, double rtol = 1e-2
+) {
+    ParityCheckResult res{};
+    res.rows_total = M;
+    double max_abs = 0.0;
+    double diff_sq = 0.0;
+    double ref_sq  = 0.0;
+    uint32_t matched = 0u;
+    for (uint32_t i = 0; i < M; ++i) {
+        const float g = f16_to_f32(gpu_f16[i]);
+        const float c = f16_to_f32(cpu_f16[i]);
+        if (!std::isfinite(g) || !std::isfinite(c)) {
+            res.has_nonfinite = true;
+            continue;
+        }
+        const double d = std::fabs(static_cast<double>(g) - static_cast<double>(c));
+        if (d > max_abs) max_abs = d;
+        diff_sq += d * d;
+        ref_sq  += static_cast<double>(c) * static_cast<double>(c);
+        if (d <= atol + rtol * std::fabs(static_cast<double>(c))) {
+            ++matched;
+        }
+    }
+    res.rows_checked = matched;
+    if (res.has_nonfinite) {
+        res.max_abs = std::numeric_limits<double>::quiet_NaN();
+        res.rel_l2  = std::numeric_limits<double>::quiet_NaN();
+        res.ok      = false;
+    } else {
+        res.max_abs = max_abs;
+        res.rel_l2  = std::sqrt(diff_sq) / std::max(std::sqrt(ref_sq), 1e-12);
+        res.ok      = (matched == M) && (max_abs <= atol);
+    }
+    return res;
+}
+
 double compute_median(std::vector<double> v) {
     if (v.empty()) return 0.0;
     std::sort(v.begin(), v.end());
@@ -232,6 +326,29 @@ struct AbEntry {
     double us      = 0.0;
     double gbs     = 0.0;
     std::string svd_gate_min;
+    // Cold-ring & timed-dispatch CPU parity metadata (used by --ab-ternary-vs-q4)
+    bool        has_verification = false;
+    double      working_set_mb   = 0.0;
+    uint32_t    slots            = 0u;
+    std::string timing_source = "";
+    double      max_abs          = 0.0;
+    double      rel_l2           = 0.0;
+    uint32_t    rows_checked     = 0u;
+    uint32_t    rows_total       = 0u;
+    bool        verified         = true;
+};
+
+// Cold-DRAM single-dispatch benchmark + NaN-poisoned timed-dispatch CPU parity check.
+// Rotates across a >= 128 MiB ring buffer of distinct weight matrices so every timed
+// iteration misses M1 L2 + SLC and reads from DRAM, and verifies 100% of rows (0..M-1)
+// on the exact final timed dispatch.
+struct ColdAbResult {
+    TimingPair        timing;
+    std::string       timing_source;
+    double            working_set_mb = 0.0;
+    uint32_t          slots          = 0u;
+    uint64_t          total_bytes    = 0u;
+    ParityCheckResult parity;
 };
 
 std::vector<AbEntry> run_ab_ternary_vs_q4(id<MTLDevice> device, id<MTLCommandQueue> queue,
@@ -245,60 +362,199 @@ std::vector<AbEntry> run_ab_ternary_vs_q4(id<MTLDevice> device, id<MTLCommandQue
     id<MTLComputePipelineState> psoTern = make_pipeline(device, libTern, "ternary_160_gemv_f16");
 
     const uint32_t M = 1408u, K = 2048u; // DeepSeek-V2-Lite expert projection
-    auto Wf = rand_normal(rng, static_cast<size_t>(M) * K, 0.2f);
+    const uint32_t K_pad = ternary_pad_k(K);
+    const uint32_t t_blocks_row = K_pad / A7_TERNARY_GROUP_SIZE;
+    const size_t   TARGET_WORKING_SET = 128ULL * 1024ULL * 1024ULL; // >= 128 MiB (defeats M1 L2 + SLC)
+    const size_t   WARMUP_ITERS = 8u;
+    const size_t   TIMED_ITERS  = 40u;
+
     auto xf = rand_normal(rng, K, 0.3f);
     auto xh = vec_f32_to_f16(xf);
+    const size_t x_bytes = xh.size() * sizeof(uint16_t);
+    const size_t y_bytes = static_cast<size_t>(M) * sizeof(uint16_t);
 
-    std::vector<Q4G64Block> Wq4(static_cast<size_t>(M) * (K / 64u));
-    quantize_q4_g64(Wf.data(), Wf.size(), Wq4.data());
-    std::vector<Mxfp4Block32> Wmx(static_cast<size_t>(M) * (K / 32u));
-    quantize_mxfp4_g32(Wf.data(), Wf.size(), Wmx.data());
-    const uint32_t t_blocks_row = (K + 159u) / 160u;
-    std::vector<TernaryBlock160> Wt(static_cast<size_t>(M) * t_blocks_row);
-    quantize_ternary_160_matrix(Wf.data(), M, K, Wt);
+    id<MTLBuffer> bX = [device newBufferWithBytes:xh.data() length:x_bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bY = [device newBufferWithLength:y_bytes options:MTLResourceStorageModeShared];
 
-    id<MTLBuffer> bX   = [device newBufferWithBytes:xh.data()  length:xh.size() * 2            options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bY   = [device newBufferWithLength:M * 2                                     options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bQ4  = [device newBufferWithBytes:Wq4.data() length:Wq4.size() * sizeof(Q4G64Block)     options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bMx  = [device newBufferWithBytes:Wmx.data() length:Wmx.size() * sizeof(Mxfp4Block32)   options:MTLResourceStorageModeShared];
-    id<MTLBuffer> bT   = [device newBufferWithBytes:Wt.data()  length:Wt.size() * sizeof(TernaryBlock160) options:MTLResourceStorageModeShared];
+    GemvParams        gp{M, K, K / A7_Q4_GROUP_SIZE, 0u};
+    Mxfp4GemvParams   mp{M, K, K / A7_MXFP4_GROUP_SIZE, 0u};
+    TernaryGemvParams tp{M, K, K_pad, t_blocks_row};
 
-    GemvParams gp{M, K, K / 64u, 0u};
-    Mxfp4GemvParams mp{M, K, K / 32u, 0u};
-    TernaryGemvParams tp{M, K, t_blocks_row, 0u};
+    auto run_cold_variant = [&](
+        size_t weight_bytes_per_slot,
+        void (^fill_slot)(uint8_t* slot_ptr, uint32_t slot_idx),
+        void (^encode_slot)(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> ring_buf, NSUInteger byte_offset),
+        void (^cpu_ref_slot)(const uint8_t* slot_ptr, uint16_t* cpu_y)
+    ) -> ColdAbResult {
+        ColdAbResult res{};
+        const size_t aligned_slot_bytes = (weight_bytes_per_slot + 255ULL) & ~255ULL;
+        const size_t num_slots = std::max<size_t>(
+            2u, (TARGET_WORKING_SET + aligned_slot_bytes - 1u) / aligned_slot_bytes);
+        const size_t ring_bytes = num_slots * aligned_slot_bytes;
+        res.slots          = static_cast<uint32_t>(num_slots);
+        res.working_set_mb = static_cast<double>(ring_bytes) / (1024.0 * 1024.0);
+        res.total_bytes    = static_cast<uint64_t>(weight_bytes_per_slot + x_bytes + y_bytes);
 
-    TimingPair t_q4 = benchmark_dispatches_timed(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
-        [e setComputePipelineState:psoQ4];
-        [e setBuffer:bQ4 offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
-        [e setBuffer:bY  offset:0 atIndex:2]; [e setBytes:&gp length:sizeof(gp) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    });
-    TimingPair t_mx = benchmark_dispatches_timed(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
-        [e setComputePipelineState:psoMx];
-        [e setBuffer:bMx offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
-        [e setBuffer:bY  offset:0 atIndex:2]; [e setBytes:&mp length:sizeof(mp) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    });
-    TimingPair t_t = benchmark_dispatches_timed(queue, 10, 200, ^(id<MTLComputeCommandEncoder> e) {
-        [e setComputePipelineState:psoTern];
-        [e setBuffer:bT  offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
-        [e setBuffer:bY  offset:0 atIndex:2]; [e setBytes:&tp length:sizeof(tp) atIndex:3];
-        [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
-    });
+        @autoreleasepool {
+            id<MTLBuffer> bRing = [device newBufferWithLength:ring_bytes options:MTLResourceStorageModeShared];
+            uint8_t* ring_ptr = static_cast<uint8_t*>([bRing contents]);
+            for (size_t s = 0; s < num_slots; ++s) {
+                fill_slot(ring_ptr + s * aligned_slot_bytes, static_cast<uint32_t>(s));
+            }
+
+            // Warmup on distinct initial slots
+            for (size_t i = 0; i < WARMUP_ITERS; ++i) {
+                const size_t slot = i % num_slots;
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_slot(enc, bRing, static_cast<NSUInteger>(slot * aligned_slot_bytes));
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+            }
+
+            // Timed cold iterations (1 GEMV per command buffer, Metal GPU timestamps)
+            std::vector<double> gpu_samples;
+            std::vector<double> wall_samples;
+            gpu_samples.reserve(TIMED_ITERS);
+            wall_samples.reserve(TIMED_ITERS);
+
+            size_t verified_slot = 0u;
+            for (size_t i = 0; i < TIMED_ITERS; ++i) {
+                const size_t slot = (WARMUP_ITERS + i) % num_slots;
+                const bool is_last = (i + 1u == TIMED_ITERS);
+                if (is_last) {
+                    // Poison output buffer with FP16 NaN (0x7E00) so any uncomputed row fails immediately
+                    uint16_t* y_ptr = static_cast<uint16_t*>([bY contents]);
+                    std::fill_n(y_ptr, M, static_cast<uint16_t>(0x7E00u));
+                    verified_slot = slot;
+                }
+                auto t0 = std::chrono::steady_clock::now();
+                @autoreleasepool {
+                    id<MTLCommandBuffer> cb = [queue commandBuffer];
+                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                    encode_slot(enc, bRing, static_cast<NSUInteger>(slot * aligned_slot_bytes));
+                    [enc endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const double gs = cb.GPUStartTime;
+                    const double ge = cb.GPUEndTime;
+                    if (gs > 0.0 && ge > gs) {
+                        gpu_samples.push_back((ge - gs) * 1e6);
+                    }
+                }
+                auto t1 = std::chrono::steady_clock::now();
+                wall_samples.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+            }
+
+            res.timing.gpu_us  = gpu_samples.empty() ? 0.0 : compute_median(gpu_samples);
+            res.timing.wall_us = compute_median(wall_samples);
+            res.timing_source  = (res.timing.gpu_us > 0.0) ? "gpu" : "wall";
+
+            // Verify 100% of rows (0..M-1) from the exact final timed dispatch against CPU reference
+            std::vector<uint16_t> gpu_y(M);
+            std::vector<uint16_t> cpu_y(M, static_cast<uint16_t>(0x7E00u));
+            std::memcpy(gpu_y.data(), [bY contents], y_bytes);
+            cpu_ref_slot(ring_ptr + verified_slot * aligned_slot_bytes, cpu_y.data());
+            res.parity = verify_fp16_output(gpu_y.data(), cpu_y.data(), M);
+        }
+        return res;
+    };
+
+    const size_t q4_blocks_slot   = static_cast<size_t>(M) * (K / A7_Q4_GROUP_SIZE);
+    const size_t mx_blocks_slot   = static_cast<size_t>(M) * (K / A7_MXFP4_GROUP_SIZE);
+    const size_t tern_blocks_slot = static_cast<size_t>(M) * t_blocks_row;
+
+    // 1. Q4_G64 (16 rows/TG, TG=(32,4,1))
+    ColdAbResult r_q4 = run_cold_variant(
+        q4_blocks_slot * sizeof(Q4G64Block),
+        ^(uint8_t* ptr, uint32_t s) {
+            fill_q4_blocks_raw(reinterpret_cast<Q4G64Block*>(ptr), q4_blocks_slot, 0x10203040u ^ (s * 0x9E3779B9u));
+        },
+        ^(id<MTLComputeCommandEncoder> e, id<MTLBuffer> ring, NSUInteger off) {
+            [e setComputePipelineState:psoQ4];
+            [e setBuffer:ring offset:off atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
+            [e setBuffer:bY   offset:0   atIndex:2]; [e setBytes:&gp length:sizeof(gp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        },
+        ^(const uint8_t* ptr, uint16_t* cpu_y) {
+            sim_q4_g64_gemv_f16(reinterpret_cast<const Q4G64Block*>(ptr), xh.data(), cpu_y, M, K);
+        }
+    );
+
+    // 2. MXFP4_G32 (16 rows/TG, TG=(32,4,1))
+    ColdAbResult r_mx = run_cold_variant(
+        mx_blocks_slot * sizeof(Mxfp4Block32),
+        ^(uint8_t* ptr, uint32_t s) {
+            fill_mxfp4_blocks_raw(reinterpret_cast<Mxfp4Block32*>(ptr), mx_blocks_slot, 0x20304050u ^ (s * 0x9E3779B9u));
+        },
+        ^(id<MTLComputeCommandEncoder> e, id<MTLBuffer> ring, NSUInteger off) {
+            [e setComputePipelineState:psoMx];
+            [e setBuffer:ring offset:off atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
+            [e setBuffer:bY   offset:0   atIndex:2]; [e setBytes:&mp length:sizeof(mp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+        },
+        ^(const uint8_t* ptr, uint16_t* cpu_y) {
+            sim_mxfp4_g32_gemv_f16(reinterpret_cast<const Mxfp4Block32*>(ptr), xh.data(), cpu_y, mp);
+        }
+    );
+
+    // 3. TernaryBlock160 (4 rows/TG, TG=(128,1,1))
+    ColdAbResult r_t = run_cold_variant(
+        tern_blocks_slot * sizeof(TernaryBlock160),
+        ^(uint8_t* ptr, uint32_t s) {
+            fill_ternary_blocks_raw(reinterpret_cast<TernaryBlock160*>(ptr), tern_blocks_slot, 0x30405060u ^ (s * 0x9E3779B9u));
+        },
+        ^(id<MTLComputeCommandEncoder> e, id<MTLBuffer> ring, NSUInteger off) {
+            [e setComputePipelineState:psoTern];
+            [e setBuffer:ring offset:off atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
+            [e setBuffer:bY   offset:0   atIndex:2]; [e setBytes:&tp length:sizeof(tp) atIndex:3];
+            [e dispatchThreadgroups:MTLSizeMake((M + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        },
+        ^(const uint8_t* ptr, uint16_t* cpu_y) {
+            sim_ternary_160_gemv_f16(reinterpret_cast<const TernaryBlock160*>(ptr), xh.data(), cpu_y, tp);
+        }
+    );
 
     std::vector<AbEntry> out;
-    auto push = [&](const char* variant, size_t bytes, const TimingPair& tm) {
-        const double eff = tm.effective_us();
-        const double gbs = (eff > 0.0) ? ((static_cast<double>(bytes) / 1e9) / (eff * 1e-6)) : 0.0;
+    auto push = [&](const char* variant, const ColdAbResult& r) {
+        const double eff = r.timing.effective_us();
+        const double gbs = (eff > 0.0) ? ((static_cast<double>(r.total_bytes) / 1e9) / (eff * 1e-6)) : 0.0;
         if (emit_text) {
-            std::printf("M1_CI_AB|hook=ternary_vs_q4|variant=%s|shape=1408x2048|bytes=%zu|us=%.2f|gbs=%.2f\n",
-                        variant, bytes, eff, gbs);
+            std::printf(
+                "M1_CI_AB|hook=ternary_vs_q4|variant=%s|shape=1408x2048|bytes=%llu|working_set_mb=%.2f|slots=%u|"
+                "timing_source=%s|gpu_us=%.2f|wall_us=%.2f|gbs=%.2f|max_abs=%.2e|rel_l2=%.2e|rows_checked=%u/%u|verified=%d\n",
+                variant, static_cast<unsigned long long>(r.total_bytes), r.working_set_mb, r.slots,
+                r.timing_source.c_str(), r.timing.gpu_us, r.timing.wall_us, gbs,
+                r.parity.max_abs, r.parity.rel_l2, r.parity.rows_checked, r.parity.rows_total,
+                r.parity.ok ? 1 : 0);
         }
-        out.push_back({"ternary_vs_q4", variant, "shape", "1408x2048", bytes, tm.gpu_us, tm.wall_us, eff, gbs, ""});
+        AbEntry entry{};
+        entry.hook             = "ternary_vs_q4";
+        entry.variant          = variant;
+        entry.extra_key        = "shape";
+        entry.extra_val        = "1408x2048";
+        entry.bytes            = r.total_bytes;
+        entry.gpu_us           = r.timing.gpu_us;
+        entry.wall_us          = r.timing.wall_us;
+        entry.us               = eff;
+        entry.gbs              = gbs;
+        entry.has_verification = true;
+        entry.working_set_mb   = r.working_set_mb;
+        entry.slots            = r.slots;
+        entry.timing_source    = r.timing_source;
+        entry.max_abs          = r.parity.max_abs;
+        entry.rel_l2           = r.parity.rel_l2;
+        entry.rows_checked     = r.parity.rows_checked;
+        entry.rows_total       = r.parity.rows_total;
+        entry.verified         = r.parity.ok;
+        out.push_back(entry);
     };
-    push("q4_g64",        Wq4.size() * sizeof(Q4G64Block),     t_q4);
-    push("mxfp4_g32",     Wmx.size() * sizeof(Mxfp4Block32),   t_mx);
-    push("ternary_g160",  Wt.size()  * sizeof(TernaryBlock160), t_t);
+    push("q4_g64",       r_q4);
+    push("mxfp4_g32",    r_mx);
+    push("ternary_g160", r_t);
     return out;
 }
 
@@ -501,6 +757,22 @@ void print_ab_json(const std::string& device_name, const std::vector<AbEntry>& e
                     static_cast<unsigned long long>(e.bytes), e.gpu_us, e.wall_us, e.us, e.gbs);
         if (!e.svd_gate_min.empty()) {
             std::printf(", \"svd_gate_min\": \"%s\"", json_escape(e.svd_gate_min).c_str());
+        }
+        if (e.has_verification) {
+            std::printf(", \"working_set_mb\": %.2f, \"slots\": %u, \"timing_source\": \"%s\"",
+                        e.working_set_mb, e.slots, json_escape(e.timing_source).c_str());
+            if (std::isfinite(e.max_abs)) {
+                std::printf(", \"max_abs\": %.6e", e.max_abs);
+            } else {
+                std::printf(", \"max_abs\": null");
+            }
+            if (std::isfinite(e.rel_l2)) {
+                std::printf(", \"rel_l2\": %.6e", e.rel_l2);
+            } else {
+                std::printf(", \"rel_l2\": null");
+            }
+            std::printf(", \"rows_checked\": %u, \"rows_total\": %u, \"verified\": %s",
+                        e.rows_checked, e.rows_total, e.verified ? "true" : "false");
         }
         std::printf("}%s\n", (i + 1u < entries.size()) ? "," : "");
     }
@@ -1186,6 +1458,16 @@ int main(int argc, const char* argv[]) {
             }
             if (emit_json) {
                 print_ab_json(std::string([[device name] UTF8String]), all_entries);
+            }
+            bool ab_ok = true;
+            for (const auto& e : all_entries) {
+                if (e.has_verification && !e.verified) {
+                    ab_ok = false;
+                }
+            }
+            if (!ab_ok) {
+                std::fprintf(stderr, "ERROR: One or more A/B variants failed CPU parity verification!\n");
+                return 1;
             }
         }
         return 0;
