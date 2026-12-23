@@ -1,1 +1,1 @@
-/workspace/wave3/harness/harness.md
+harness/harness.md
