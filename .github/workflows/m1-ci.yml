@@ -65,7 +65,7 @@ jobs:
   # ---------------------------------------------------------------------------
   engine-ci:
     name: Engine CPU + Metal checks (macos-14)
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Checkout
@@ -452,7 +452,7 @@ jobs:
   moe-16b-skipped:
     name: "16B MoE skipped (needs larger runner)"
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_16b_moe && !inputs.larger_runner }}
-    runs-on: macos-14
+    runs-on: macos-15
     timeout-minutes: 60
     steps:
       - name: Explain skip
