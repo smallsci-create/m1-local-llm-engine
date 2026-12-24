@@ -361,11 +361,12 @@ kernel void rmsnorm_batch_f16_f32(
     constant     PrefillRmsNormParams& params   [[buffer(4)]],
     uint3 tg_id                                 [[threadgroup_position_in_grid]],
     uint  tid                                   [[thread_index_in_threadgroup]],
-    uint  tg_size                               [[threads_per_threadgroup]],
+    uint3 tg_size3                              [[threads_per_threadgroup]],
     uint  sg_id                                 [[simdgroup_index_in_threadgroup]],
     uint  lane                                  [[thread_index_in_simdgroup]]
 ) {
     const uint t = tg_id.x;
+    const uint tg_size = tg_size3.x;
     if (t >= params.chunk_len) {
         return;
     }
