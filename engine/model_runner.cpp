@@ -17,6 +17,7 @@
 #include "cpu_ref_ops.hpp"
 #include "byte_ledger.hpp"
 #include "safetensors_loader.hpp"
+#include "e2e_q4_model.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -783,18 +784,174 @@ int run_load_safetensors_cpu(const std::string& path, const std::string& request
     return ok ? 0 : 1;
 }
 
+
+int run_e2e_q4_cpu(const std::string& checkpoint_dir,
+                   const std::string& prompt_ids_csv,
+                   uint32_t max_new_tokens,
+                   const std::string& kv_fmt_str,
+                   const std::string& dump_logits_path,
+                   bool eos_stop) {
+    std::vector<uint32_t> prompt_ids;
+    {
+        std::stringstream ss(prompt_ids_csv);
+        std::string item;
+        while (std::getline(ss, item, ',')) {
+            if (item.empty()) continue;
+            char* endp = nullptr;
+            const unsigned long val = std::strtoul(item.c_str(), &endp, 10);
+            if (!endp || *endp != '\0') {
+                std::fprintf(stderr, "[ERROR] invalid prompt token id: '%s'\n", item.c_str());
+                return 1;
+            }
+            prompt_ids.push_back(static_cast<uint32_t>(val));
+        }
+    }
+    if (prompt_ids.empty()) {
+        std::fprintf(stderr, "[ERROR] --prompt-ids must contain at least one token id\n");
+        return 1;
+    }
+
+    E2eKvFormat kv_fmt = E2eKvFormat::Q8_G32;
+    if (kv_fmt_str == "fp32" || kv_fmt_str == "FP32") {
+        kv_fmt = E2eKvFormat::FP32;
+    } else if (kv_fmt_str != "q8" && kv_fmt_str != "Q8" && !kv_fmt_str.empty()) {
+        std::fprintf(stderr, "[ERROR] unknown --kv-fmt '%s' (expected q8 or fp32)\n", kv_fmt_str.c_str());
+        return 1;
+    }
+
+    const uint32_t max_seq = static_cast<uint32_t>(prompt_ids.size()) + max_new_tokens + 16u;
+    E2eQ4Model model;
+    std::string err;
+    const auto t_load0 = std::chrono::steady_clock::now();
+    if (!model.load(checkpoint_dir, max_seq, kv_fmt, err)) {
+        std::fprintf(stderr, "[ERROR] E2E model load failed: %s\n", err.c_str());
+        return 1;
+    }
+    const auto t_load1 = std::chrono::steady_clock::now();
+    const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
+
+    std::printf("====================================================================================================\n");
+    std::printf(" Apple7 M1 Metal + CPU-Parity Decode Engine — Real-Weight E2E Forward & Greedy Decode (CPU_VERIFIED)\n");
+    std::printf("====================================================================================================\n");
+    std::printf(" Checkpoint   : %s\n", checkpoint_dir.c_str());
+    std::printf(" Architecture : model_type=%s | L=%u | d=%u | inter=%u | heads=%u/%u (hd=%u) | vocab=%u\n",
+                model.cfg.model_type.c_str(), model.cfg.num_hidden_layers, model.cfg.hidden_size,
+                model.cfg.intermediate_size, model.cfg.num_attention_heads, model.cfg.num_key_value_heads,
+                model.cfg.head_dim, model.cfg.vocab_size);
+    std::printf(" Quant & KV   : Q%u_G%u | packed_Q4=%.2f MiB | kv_fmt=%s | tied_lm_head=%s | load=%.1f ms\n",
+                model.cfg.quant_bits, model.cfg.quant_group_size,
+                static_cast<double>(model.total_packed_q4_bytes) / (1024.0 * 1024.0),
+                (kv_fmt == E2eKvFormat::Q8_G32) ? "Q8_G32" : "FP32",
+                model.tied_lm_head ? "true" : "false", load_ms);
+
+    std::vector<float> logits;
+    uint32_t pos = 0u;
+
+    // Prefill prompt tokens through the exact same decode_step codepath
+    const auto t_pf0 = std::chrono::steady_clock::now();
+    for (size_t i = 0; i < prompt_ids.size(); ++i) {
+        const bool need_logits = (i + 1u == prompt_ids.size());
+        if (!model.forward_token(prompt_ids[i], pos++, logits, need_logits)) {
+            std::fprintf(stderr, "[ERROR] forward_token failed during prefill at pos=%u\n", pos - 1u);
+            return 1;
+        }
+    }
+    const auto t_pf1 = std::chrono::steady_clock::now();
+    const double prefill_ms = std::chrono::duration<double, std::milli>(t_pf1 - t_pf0).count();
+
+    if (!dump_logits_path.empty()) {
+        std::ofstream ofs(dump_logits_path, std::ios::binary);
+        if (!ofs) {
+            std::fprintf(stderr, "[ERROR] failed to open --dump-logits path: %s\n", dump_logits_path.c_str());
+            return 1;
+        }
+        ofs.write(reinterpret_cast<const char*>(logits.data()),
+                  static_cast<std::streamsize>(logits.size() * sizeof(float)));
+    }
+
+    std::vector<uint32_t> gen_ids;
+    std::vector<float> gen_top1_logits;
+    gen_ids.reserve(max_new_tokens);
+    gen_top1_logits.reserve(max_new_tokens);
+
+    const auto t_dec0 = std::chrono::steady_clock::now();
+    for (uint32_t step = 0; step < max_new_tokens; ++step) {
+        float top1_val = 0.0f;
+        const uint32_t next_tok = argmax_f32(logits, top1_val);
+        gen_ids.push_back(next_tok);
+        gen_top1_logits.push_back(top1_val);
+
+        if (eos_stop && model.cfg.eos_token_id != 0u && next_tok == model.cfg.eos_token_id) {
+            break;
+        }
+        if (step + 1u < max_new_tokens) {
+            if (!model.forward_token(next_tok, pos++, logits, true)) {
+                std::fprintf(stderr, "[ERROR] forward_token failed during decode at pos=%u\n", pos - 1u);
+                return 1;
+            }
+        }
+    }
+    const auto t_dec1 = std::chrono::steady_clock::now();
+    const double decode_ms = std::chrono::duration<double, std::milli>(t_dec1 - t_dec0).count();
+    const uint32_t decode_steps = (gen_ids.size() > 1u) ? static_cast<uint32_t>(gen_ids.size() - 1u) : 0u;
+    const double decode_tok_s = (decode_steps > 0u && decode_ms > 0.0) ? (static_cast<double>(decode_steps) * 1000.0 / decode_ms) : 0.0;
+
+    std::printf(" Prefill      : %zu prompt tokens in %.1f ms\n", prompt_ids.size(), prefill_ms);
+    std::printf(" Decode       : %zu generated tokens (%u forward steps in %.1f ms, %.2f tok/s, CPU_VERIFIED)\n",
+                gen_ids.size(), decode_steps, decode_ms, decode_tok_s);
+    std::printf(" First Top-1  : token_id=%u | logit=%.6f\n", gen_ids[0], gen_top1_logits[0]);
+    std::printf(" GEN_IDS=");
+    for (size_t i = 0; i < gen_ids.size(); ++i) {
+        std::printf("%s%u", (i == 0u) ? "" : ",", gen_ids[i]);
+    }
+    std::printf("\n");
+    std::printf(" GEN_LOGITS=");
+    for (size_t i = 0; i < gen_top1_logits.size(); ++i) {
+        std::printf("%s%.4f", (i == 0u) ? "" : ",", gen_top1_logits[i]);
+    }
+    std::printf("\n");
+    std::printf(" M1_E2E|status=CPU_VERIFIED|kv_fmt=%s|prompt_tokens=%zu|gen_tokens=%zu|prefill_ms=%.2f|decode_ms=%.2f|decode_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
+                (kv_fmt == E2eKvFormat::Q8_G32) ? "Q8_G32" : "FP32",
+                prompt_ids.size(), gen_ids.size(), prefill_ms, decode_ms, decode_tok_s,
+                gen_ids[0], gen_top1_logits[0]);
+    std::printf(" M1_TIMING=PENDING_M1\n");
+    return 0;
+}
+
 } // namespace
 
 int main(int argc, const char* argv[]) {
     std::string safetensors_path;
     std::string layer_prefix;
+    std::string e2e_dir;
+    std::string prompt_ids_csv;
+    std::string kv_fmt_str = "q8";
+    std::string dump_logits_path;
+    uint32_t max_new_tokens = 32u;
+    bool eos_stop = false;
+
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
         if (arg == "--load-safetensors" && i + 1 < argc) {
             safetensors_path = argv[++i];
         } else if (arg == "--layer-prefix" && i + 1 < argc) {
             layer_prefix = argv[++i];
+        } else if (arg == "--e2e-dir" && i + 1 < argc) {
+            e2e_dir = argv[++i];
+        } else if (arg == "--prompt-ids" && i + 1 < argc) {
+            prompt_ids_csv = argv[++i];
+        } else if (arg == "--max-new-tokens" && i + 1 < argc) {
+            max_new_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+        } else if (arg == "--kv-fmt" && i + 1 < argc) {
+            kv_fmt_str = argv[++i];
+        } else if (arg == "--dump-logits" && i + 1 < argc) {
+            dump_logits_path = argv[++i];
+        } else if (arg == "--eos-stop") {
+            eos_stop = true;
         }
+    }
+    if (!e2e_dir.empty()) {
+        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, max_new_tokens, kv_fmt_str, dump_logits_path, eos_stop);
     }
     if (!safetensors_path.empty()) {
         return run_load_safetensors_cpu(safetensors_path, layer_prefix);

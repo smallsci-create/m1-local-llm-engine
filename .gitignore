@@ -1,5 +1,7 @@
 # --- Model weights / large model files ---
 /models/
+/checkpoints/
+checkpoints/
 models/
 *.gguf
 *.safetensors

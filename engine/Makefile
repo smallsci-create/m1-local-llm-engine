@@ -10,7 +10,7 @@ METAL_SRCS := q4_gemv_apple7.metal decode_ops_apple7.metal mla_absorbed_apple7.m
               two_stage_lm_head_apple7.metal mla_quant_latent_apple7.metal
 
 HEADERS    := q4_types.h cpu_ref_ops.hpp mla_ternary_ops.hpp mxfp4_ops.hpp \
-              cycle1_guards.hpp two_stage_lm_head_ops.hpp mla_quant_latent_ops.hpp byte_ledger.hpp safetensors_loader.hpp
+              cycle1_guards.hpp two_stage_lm_head_ops.hpp mla_quant_latent_ops.hpp byte_ledger.hpp safetensors_loader.hpp e2e_q4_model.hpp
 
 .PHONY: all test test-asan run m1 m1-ci-ab m1-bench-layer metallib check-metal check-host clean
 

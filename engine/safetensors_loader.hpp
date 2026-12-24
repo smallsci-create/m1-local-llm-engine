@@ -87,6 +87,15 @@ struct JsonVal {
         return fallback;
     }
 
+    double as_double(double fallback = 0.0) const {
+        if (kind != Kind::Number) return fallback;
+        return is_int ? static_cast<double>(ival) : nval;
+    }
+
+    bool as_bool(bool fallback = false) const {
+        return (kind == Kind::Bool) ? bval : fallback;
+    }
+
     std::string as_string(const std::string& fallback = "") const {
         return (kind == Kind::String) ? sval : fallback;
     }
@@ -464,6 +473,15 @@ struct ModelConfigInfo {
     uint32_t num_experts_per_tok = 0u;
     uint32_t quant_group_size = 0u;
     uint32_t quant_bits = 0u;
+    uint32_t num_key_value_heads = 0u;
+    uint32_t intermediate_size = 0u;
+    uint32_t head_dim = 0u;
+    uint32_t max_position_embeddings = 0u;
+    uint32_t bos_token_id = 0u;
+    uint32_t eos_token_id = 0u;
+    double   rms_norm_eps = 1e-6;
+    double   rope_theta = 10000.0;
+    bool     tie_word_embeddings = false;
 };
 
 namespace detail {
@@ -563,8 +581,21 @@ inline bool load_model_config(const std::string& dir_or_file, ModelConfigInfo& o
     out.num_attention_heads = u32("num_attention_heads");
     out.kv_lora_rank        = u32("kv_lora_rank");
     out.qk_rope_head_dim    = u32("qk_rope_head_dim");
-    out.n_routed_experts    = u32("n_routed_experts");
-    out.num_experts_per_tok = u32("num_experts_per_tok");
+    out.n_routed_experts        = u32("n_routed_experts");
+    out.num_experts_per_tok     = u32("num_experts_per_tok");
+    out.num_key_value_heads     = u32("num_key_value_heads");
+    out.intermediate_size       = u32("intermediate_size");
+    out.head_dim                = u32("head_dim");
+    out.max_position_embeddings = u32("max_position_embeddings");
+    out.bos_token_id            = u32("bos_token_id");
+    out.eos_token_id            = u32("eos_token_id");
+    if (const JsonVal* eps = root.get("rms_norm_eps"))        out.rms_norm_eps        = eps->as_double(1e-6);
+    if (const JsonVal* rt  = root.get("rope_theta"))          out.rope_theta          = rt->as_double(10000.0);
+    if (const JsonVal* tie = root.get("tie_word_embeddings")) out.tie_word_embeddings = tie->as_bool(false);
+    if (out.num_key_value_heads == 0u) out.num_key_value_heads = out.num_attention_heads;
+    if (out.head_dim == 0u && out.num_attention_heads > 0u) {
+        out.head_dim = out.hidden_size / out.num_attention_heads;
+    }
 
     const JsonVal* q = root.get("quantization");
     if (!q) q = root.get("quantization_config");
