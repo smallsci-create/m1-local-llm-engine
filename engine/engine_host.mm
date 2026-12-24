@@ -1405,7 +1405,8 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                      const std::string& prompt_ids_csv,
                      uint32_t max_new_tokens,
                      const std::string& dump_logits_path,
-                     bool eos_stop) {
+                     bool eos_stop,
+                     uint32_t warmup_runs) {
     std::vector<uint32_t> prompt_ids;
     {
         std::stringstream ss(prompt_ids_csv);
@@ -1452,6 +1453,7 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     id<MTLComputePipelineState> psoAddRes   = make_pipeline(device, opsLib,  "add_residual_f16");
     id<MTLComputePipelineState> psoRopeF32  = make_pipeline(device, opsLib,  "rope_kv_append_f32");
     id<MTLComputePipelineState> psoAttnF32  = make_pipeline(device, opsLib,  "decode_attn_f32");
+    id<MTLComputePipelineState> psoQkNorm   = make_pipeline(device, opsLib,  "qk_rmsnorm_f16");
 
     const uint32_t D      = model.cfg.hidden_size;
     const uint32_t n_L    = model.cfg.num_hidden_layers;
@@ -1580,6 +1582,26 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                 encGemv(ml.k_w, bNorm, bK, ml.k_b, kv_dim, D);
                 encGemv(ml.v_w, bNorm, bV, ml.v_b, kv_dim, D);
 
+                // 2b. Optional per-head QK-norm (Qwen3, applied before RoPE)
+                if (ml.q_norm != nil) {
+                    const RmsNormParams rn_q{hd, eps, n_h, 0u};
+                    [enc setComputePipelineState:psoQkNorm];
+                    [enc setBuffer:bQ offset:0 atIndex:0];
+                    [enc setBuffer:ml.q_norm offset:0 atIndex:1];
+                    [enc setBytes:&rn_q length:sizeof(rn_q) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_h, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                if (ml.k_norm != nil) {
+                    const RmsNormParams rn_k{hd, eps, n_kv, 0u};
+                    [enc setComputePipelineState:psoQkNorm];
+                    [enc setBuffer:bK offset:0 atIndex:0];
+                    [enc setBuffer:ml.k_norm offset:0 atIndex:1];
+                    [enc setBytes:&rn_k length:sizeof(rn_k) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_kv, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+
                 // 3. RoPE + FP32 KV append
                 const RopeKvParams rp{n_h, n_kv, hd, pos, max_seq, theta, 1.0f, 0u};
                 [enc setComputePipelineState:psoRopeF32];
@@ -1676,6 +1698,24 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         if (out_gpu_ms <= 0.0) out_gpu_ms = out_wall_ms;
         return true;
     };
+
+    // Optional untimed warm-up runs (for warm-to-warm alternating speed trials)
+    for (uint32_t w = 0; w < warmup_runs; ++w) {
+        uint32_t wpos = 0u;
+        double dg = 0.0, dw = 0.0;
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            forward_token_gpu(prompt_ids[i], wpos++, (i + 1u == prompt_ids.size()), dg, dw);
+        }
+        std::vector<float> wlog(V, 0.0f);
+        std::memcpy(wlog.data(), [bLogits contents], V * sizeof(float));
+        const uint32_t w_steps = std::min(max_new_tokens, 8u);
+        for (uint32_t s = 0; s + 1u < w_steps; ++s) {
+            float dummy_max = 0.0f;
+            const uint32_t ntok = argmax_f32(wlog, dummy_max);
+            forward_token_gpu(ntok, wpos++, true, dg, dw);
+            std::memcpy(wlog.data(), [bLogits contents], V * sizeof(float));
+        }
+    }
 
     uint32_t pos = 0u;
     double prefill_gpu_ms = 0.0, prefill_wall_ms = 0.0;
@@ -1776,6 +1816,7 @@ int main(int argc, const char* argv[]) {
     std::string prompt_ids_csv;
     std::string dump_logits_path;
     uint32_t max_new_tokens = 32u;
+    uint32_t warmup_runs = 0u;
     bool eos_stop = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -1798,6 +1839,7 @@ int main(int argc, const char* argv[]) {
         else if (arg == "--prompt-ids" && i + 1 < argc)       prompt_ids_csv = argv[++i];
         else if (arg == "--max-new-tokens" && i + 1 < argc)   max_new_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--dump-logits" && i + 1 < argc)      dump_logits_path = argv[++i];
+        else if (arg == "--warmup-runs" && i + 1 < argc)      warmup_runs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--eos-stop")                         eos_stop = true;
     }
     bl_cfg.json = emit_json;
@@ -1810,7 +1852,7 @@ int main(int argc, const char* argv[]) {
                 return 1;
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];
-            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, max_new_tokens, dump_logits_path, eos_stop);
+            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, max_new_tokens, dump_logits_path, eos_stop, warmup_runs);
         }
     }
 

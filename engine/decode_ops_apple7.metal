@@ -543,3 +543,41 @@ kernel void decode_attn_f32(
         out_f16[(ulong)h * (ulong)head_dim + j * A7_SIMD_WIDTH + lane] = half(acc_reg[j] * inv_l);
     }
 }
+
+// -----------------------------------------------------------------------------
+// Kernel 10: qk_rmsnorm_f16
+//   Per-head RMSNorm for Qwen3 QK-norm (applied in-place to Q or K before RoPE).
+//   1 simdgroup (32 lanes) per head; supports head_dim multiple of 32 <= 256.
+//   params.dim = head_dim, params.eps = eps, params.has_residual = n_heads.
+//   Grid: threadgroups = (n_heads, 1, 1), threads_per_tg = (32, 1, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void qk_rmsnorm_f16(
+    device       half*          x       [[buffer(0)]],
+    device const half*          weight  [[buffer(1)]],
+    constant     RmsNormParams& params  [[buffer(2)]],
+    uint3 tg_id                         [[threadgroup_position_in_grid]],
+    uint  lane                          [[thread_index_in_simdgroup]]
+) {
+    const uint h = tg_id.x;
+    if (h >= params.has_residual) {
+        return;
+    }
+    const uint head_dim = params.dim;
+    const uint chunks = head_dim / A7_SIMD_WIDTH;
+    const ulong base = (ulong)h * (ulong)head_dim;
+
+    float v[8];
+    float local_sq = 0.0f;
+    for (uint j = 0; j < chunks; ++j) {
+        const float val = float(x[base + j * A7_SIMD_WIDTH + lane]);
+        v[j] = val;
+        local_sq = fma(val, val, local_sq);
+    }
+    const float total_sq = simd_sum(local_sq);
+    const float inv_rms = rsqrt(total_sq / float(head_dim) + params.eps);
+    for (uint j = 0; j < chunks; ++j) {
+        const uint idx = j * A7_SIMD_WIDTH + lane;
+        x[base + idx] = half(v[j] * inv_rms * float(weight[idx]));
+    }
+}
