@@ -341,8 +341,8 @@ jobs:
           cat "$log"
           exit $rc_all
 
-      # (b2) Real-weight Metal E2E (FP32 KV) vs independent mlx-lm cross-check -----
-      - name: "(b2) Metal E2E Qwen2.5-0.5B + Qwen3-0.6B (FP32 KV, QK-norm) vs mlx-lm [CI_MEASURED_M1]"
+      # (b2) Real-weight Metal E2E (FP32 KV) vs mlx-lm float32 diagnostic ---------
+      - name: "(b2) Metal E2E vs mlx-lm(float32) + Qwen3 split diagnostic [CI_MEASURED_M1]"
         id: e2e_metal
         run: |
           set -uo pipefail
@@ -362,23 +362,25 @@ jobs:
           python3 -m venv /tmp/venv_mlx
           /tmp/venv_mlx/bin/pip install --quiet --upgrade pip
           /tmp/venv_mlx/bin/pip install --quiet mlx-lm
-          /tmp/venv_mlx/bin/python3 tools/verify_e2e_metal_vs_mlx.py \
+          /tmp/venv_mlx/bin/pip show mlx mlx-lm | grep -E '^(Name|Version)' | tee ci_logs/09e_mlx_versions.txt
+          /tmp/venv_mlx/bin/python3 tools/verify_mlx_f32_diag.py \
             --ckpt-dir /tmp/qwen25_05b_4bit \
             --model-name Qwen2.5-0.5B-Instruct-4bit \
             --host-bin "$PWD/ci_build/engine_host" \
             --cpu-bin "$PWD/ci_build/model_runner" \
-            --engine-dir "$PWD/engine" --alt-pairs 5 2>&1 | tee ci_logs/09c_metal_e2e_qwen25_05b.txt
+            --engine-dir "$PWD/engine" 2>&1 | tee ci_logs/09c_metal_f32_qwen25_05b.txt
           rc1=${PIPESTATUS[0]}
-          /tmp/venv_mlx/bin/python3 tools/verify_e2e_metal_vs_mlx.py \
+          /tmp/venv_mlx/bin/python3 tools/verify_mlx_f32_diag.py \
             --ckpt-dir /tmp/qwen3_06b_4bit \
             --model-name Qwen3-0.6B-4bit \
             --host-bin "$PWD/ci_build/engine_host" \
             --cpu-bin "$PWD/ci_build/model_runner" \
-            --engine-dir "$PWD/engine" --alt-pairs 5 2>&1 | tee ci_logs/09d_metal_e2e_qwen3_06b.txt
+            --engine-dir "$PWD/engine" --split-diag 2>&1 | tee ci_logs/09d_metal_f32_qwen3_06b.txt
           rc2=${PIPESTATUS[0]}
           rc=$((rc1 | rc2))
           echo "e2e_metal_rc=$rc" >> "$GITHUB_OUTPUT"
           exit $rc
+
       # (c) bandwidth probe --------------------------------------------------------
       - name: "(c) Build and run m1_instrumentation/m1_bandwidth_probe.mm [CI_MEASURED_M1]"
         id: probe

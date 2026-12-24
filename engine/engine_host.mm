@@ -1406,7 +1406,9 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                      uint32_t max_new_tokens,
                      const std::string& dump_logits_path,
                      bool eos_stop,
-                     uint32_t warmup_runs) {
+                     uint32_t warmup_runs,
+                     const std::string& teacher_force_csv,
+                     const std::string& dump_step_logits_path) {
     std::vector<uint32_t> prompt_ids;
     {
         std::stringstream ss(prompt_ids_csv);
@@ -1742,6 +1744,69 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                   static_cast<std::streamsize>(logits.size() * sizeof(float)));
     }
 
+    // Teacher-forced mode: feed the exact provided token IDs at each step
+    // (instead of our own argmax) and dump every step's full FP32 logit vector.
+    if (!teacher_force_csv.empty()) {
+        std::vector<uint32_t> tf_ids;
+        std::stringstream tfs(teacher_force_csv);
+        std::string item;
+        while (std::getline(tfs, item, ',')) {
+            if (item.empty()) continue;
+            char* endp = nullptr;
+            const unsigned long val = std::strtoul(item.c_str(), &endp, 10);
+            if (!endp || *endp != '\0') {
+                std::fprintf(stderr, "[ERROR] invalid teacher-force token id: '%s'\n", item.c_str());
+                return 1;
+            }
+            tf_ids.push_back(static_cast<uint32_t>(val));
+        }
+        if (tf_ids.empty()) {
+            std::fprintf(stderr, "[ERROR] --teacher-force-ids must contain at least one token id\n");
+            return 1;
+        }
+        std::ofstream tfofs;
+        if (!dump_step_logits_path.empty()) {
+            tfofs.open(dump_step_logits_path, std::ios::binary);
+            if (!tfofs) {
+                std::fprintf(stderr, "[ERROR] failed to open --dump-step-logits path: %s\n", dump_step_logits_path.c_str());
+                return 1;
+            }
+        }
+        std::vector<uint32_t> tf_top1;
+        std::vector<float> tf_top1_val;
+        for (size_t s = 0; s < tf_ids.size(); ++s) {
+            if (tfofs.is_open()) {
+                tfofs.write(reinterpret_cast<const char*>(logits.data()),
+                            static_cast<std::streamsize>(logits.size() * sizeof(float)));
+            }
+            float top1_val = 0.0f;
+            const uint32_t top1 = argmax_f32(logits, top1_val);
+            if (!std::isfinite(top1_val)) {
+                std::fprintf(stderr, "[ERROR] Non-finite logit at teacher-forced step %zu!\n", s);
+                return 1;
+            }
+            tf_top1.push_back(top1);
+            tf_top1_val.push_back(top1_val);
+            if (s + 1u < tf_ids.size()) {
+                double g_ms = 0.0, w_ms = 0.0;
+                if (!forward_token_gpu(tf_ids[s], pos++, true, g_ms, w_ms)) {
+                    std::fprintf(stderr, "[ERROR] Metal forward failed at teacher-forced step %zu\n", s);
+                    return 1;
+                }
+                std::memcpy(logits.data(), [bLogits contents], V * sizeof(float));
+            }
+        }
+        if (tfofs.is_open()) tfofs.close();
+        std::printf(" TEACHER_FORCED: %zu steps | vocab=%u | step_logits=%s\n",
+                    tf_ids.size(), V, dump_step_logits_path.empty() ? "(none)" : dump_step_logits_path.c_str());
+        std::printf(" TF_TOP1=");
+        for (size_t i = 0; i < tf_top1.size(); ++i) std::printf("%s%u", (i == 0u) ? "" : ",", tf_top1[i]);
+        std::printf("\n");
+        std::printf(" M1_E2E_TF|provenance=CI_MEASURED_M1|kv_fmt=FP32|prompt_tokens=%zu|steps=%zu|vocab=%u\n",
+                    prompt_ids.size(), tf_ids.size(), V);
+        return 0;
+    }
+
     std::vector<uint32_t> gen_ids;
     std::vector<float> gen_top1_logits;
     gen_ids.reserve(max_new_tokens);
@@ -1817,6 +1882,8 @@ int main(int argc, const char* argv[]) {
     std::string dump_logits_path;
     uint32_t max_new_tokens = 32u;
     uint32_t warmup_runs = 0u;
+    std::string teacher_force_csv;
+    std::string dump_step_logits_path;
     bool eos_stop = false;
 
     for (int i = 1; i < argc; ++i) {
@@ -1852,7 +1919,7 @@ int main(int argc, const char* argv[]) {
                 return 1;
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];
-            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, max_new_tokens, dump_logits_path, eos_stop, warmup_runs);
+            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, max_new_tokens, dump_logits_path, eos_stop, warmup_runs, teacher_force_csv, dump_step_logits_path);
         }
     }
 

@@ -790,7 +790,9 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
                    uint32_t max_new_tokens,
                    const std::string& kv_fmt_str,
                    const std::string& dump_logits_path,
-                   bool eos_stop) {
+                   bool eos_stop,
+                   const std::string& teacher_force_csv,
+                   const std::string& dump_step_logits_path) {
     std::vector<uint32_t> prompt_ids;
     {
         std::stringstream ss(prompt_ids_csv);
@@ -869,6 +871,45 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
                   static_cast<std::streamsize>(logits.size() * sizeof(float)));
     }
 
+    if (!teacher_force_csv.empty()) {
+        std::vector<uint32_t> tf_ids;
+        std::stringstream tfs(teacher_force_csv);
+        std::string item;
+        while (std::getline(tfs, item, ',')) {
+            if (item.empty()) continue;
+            tf_ids.push_back(static_cast<uint32_t>(std::strtoul(item.c_str(), nullptr, 10)));
+        }
+        std::ofstream tfofs;
+        if (!dump_step_logits_path.empty()) {
+            tfofs.open(dump_step_logits_path, std::ios::binary);
+            if (!tfofs) {
+                std::fprintf(stderr, "[ERROR] failed to open --dump-step-logits path: %s\n", dump_step_logits_path.c_str());
+                return 1;
+            }
+        }
+        std::vector<uint32_t> tf_top1;
+        for (size_t s = 0; s < tf_ids.size(); ++s) {
+            if (tfofs.is_open()) {
+                tfofs.write(reinterpret_cast<const char*>(logits.data()),
+                            static_cast<std::streamsize>(logits.size() * sizeof(float)));
+            }
+            float top1_val = 0.0f;
+            tf_top1.push_back(argmax_f32(logits, top1_val));
+            if (s + 1u < tf_ids.size()) {
+                if (!model.forward_token(tf_ids[s], pos++, logits, true)) {
+                    std::fprintf(stderr, "[ERROR] CPU forward failed at teacher-forced step %zu\n", s);
+                    return 1;
+                }
+            }
+        }
+        if (tfofs.is_open()) tfofs.close();
+        std::printf(" TEACHER_FORCED: %zu steps (CPU_VERIFIED, kv_fmt=%s)\n", tf_ids.size(), kv_fmt_str.c_str());
+        std::printf(" TF_TOP1=");
+        for (size_t i = 0; i < tf_top1.size(); ++i) std::printf("%s%u", (i == 0u) ? "" : ",", tf_top1[i]);
+        std::printf("\n");
+        return 0;
+    }
+
     std::vector<uint32_t> gen_ids;
     std::vector<float> gen_top1_logits;
     gen_ids.reserve(max_new_tokens);
@@ -929,6 +970,8 @@ int main(int argc, const char* argv[]) {
     std::string dump_logits_path;
     uint32_t max_new_tokens = 32u;
     bool eos_stop = false;
+    std::string teacher_force_csv;
+    std::string dump_step_logits_path;
 
     for (int i = 1; i < argc; ++i) {
         std::string arg(argv[i]);
@@ -948,10 +991,14 @@ int main(int argc, const char* argv[]) {
             dump_logits_path = argv[++i];
         } else if (arg == "--eos-stop") {
             eos_stop = true;
+        } else if (arg == "--teacher-force-ids" && i + 1 < argc) {
+            teacher_force_csv = argv[++i];
+        } else if (arg == "--dump-step-logits" && i + 1 < argc) {
+            dump_step_logits_path = argv[++i];
         }
     }
     if (!e2e_dir.empty()) {
-        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, max_new_tokens, kv_fmt_str, dump_logits_path, eos_stop);
+        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, max_new_tokens, kv_fmt_str, dump_logits_path, eos_stop, teacher_force_csv, dump_step_logits_path);
     }
     if (!safetensors_path.empty()) {
         return run_load_safetensors_cpu(safetensors_path, layer_prefix);
