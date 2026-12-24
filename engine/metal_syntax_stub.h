@@ -56,6 +56,38 @@ inline float rint(float x) { return std::rint(x); }
 template <typename T, typename U> inline T as_type(U u) { T t; std::memcpy(&t, &u, sizeof(T) < sizeof(U) ? sizeof(T) : sizeof(U)); return t; }
 inline float simd_sum(float x) { return x; }
 inline float simd_max(float x) { return x; }
+inline bool isfinite(float x) { return std::isfinite(x); }
+inline void simdgroup_barrier(mem_flags) {}
+
+// Minimal stubs for <metal_simdgroup_matrix> (Apple7 MSL 2.3+ / 3.0)
+template <typename T, ulong C, ulong R>
+struct simdgroup_matrix {
+    T v;
+    simdgroup_matrix() : v(T(0.0f)) {}
+    explicit simdgroup_matrix(T x) : v(x) {}
+};
+using simdgroup_half8x8  = simdgroup_matrix<half, 8, 8>;
+using simdgroup_float8x8 = simdgroup_matrix<float, 8, 8>;
+
+template <typename T, ulong C, ulong R>
+inline simdgroup_matrix<T, C, R> make_filled_simdgroup_matrix(T val) {
+    return simdgroup_matrix<T, C, R>(val);
+}
+template <typename T, ulong C, ulong R>
+inline void simdgroup_load(simdgroup_matrix<T, C, R>& d, const T* src, ulong elements_per_row) {
+    (void)d; (void)src; (void)elements_per_row;
+}
+template <typename T, ulong C, ulong R>
+inline void simdgroup_store(const simdgroup_matrix<T, C, R>& d, T* dst, ulong elements_per_row) {
+    (void)d; (void)dst; (void)elements_per_row;
+}
+template <typename T, typename U, typename V, ulong C, ulong R>
+inline void simdgroup_multiply_accumulate(simdgroup_matrix<V, C, R>& d,
+                                          const simdgroup_matrix<T, C, R>& a,
+                                          const simdgroup_matrix<U, C, R>& b,
+                                          const simdgroup_matrix<V, C, R>& c) {
+    (void)d; (void)a; (void)b; (void)c;
+}
 } // namespace metal
 
 #endif // METAL_SYNTAX_STUB_H

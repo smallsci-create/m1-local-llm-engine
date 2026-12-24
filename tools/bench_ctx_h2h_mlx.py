@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
 Batched-prefill CI harness (Priority #1 of the Dec 24 roadmap):
-  Check 2: engine batched (C=64) vs sequential token-by-token prefill parity
+  Check 2: engine batched (C=128) vs sequential token-by-token prefill parity
            (step-0 logits + 50-token greedy) at 512 / 2048 / 4096, both dense models.
-  Check 3: engine batched (C=64) step-0 logits vs mlx-lm float32 at 512 / 2048 / 4096.
+  Check 3: engine batched (C=128) step-0 logits vs mlx-lm float32 at 512 / 2048 / 4096.
   Check 4: Qwen3-0.6B 50-step teacher-forced same-token parity vs mlx-lm float32 at
            2048 / 4096, plus free-running greedy vs mlx-lm float32 and vs mlx-lm default.
   Check 5: Priority #2 alternating warm head-to-head vs mlx-lm (1 warm-up + 4 pairs
@@ -27,7 +27,7 @@ Timing definitions (both engines, wall clock):
   prefill = processing all prompt tokens up to and including the logits after the
             last prompt token (first generated token chosen from them).
   decode  = the following (max_new_tokens - 1) single-token forward steps.
-  engine prefill = batched_chunked (chunk=64) by default in this run;
+  engine prefill = batched_chunked (chunk=128 by default, --prefill-chunk) in this run;
   mlx-lm prefill = batched (chunks of prefill_step_size=2048).
 """
 
@@ -46,7 +46,7 @@ import numpy as np
 
 LIMIT = 0.005
 CTXS = [512, 2048, 4096]
-CHUNK = 64
+CHUNK = 128  # default batched prefill chunk (engine default is also 128)
 CORPUS_FILES = ["README.md", "EXPERIENCE.md", "STATUS.md", "architecture/budget_2min.md"]
 PROV = "CI_MEASURED_M1"
 
@@ -273,6 +273,10 @@ def main():
     ap.add_argument("--budget-min", type=float, default=50.0)
     ap.add_argument("--pairs", type=int, default=4)
     ap.add_argument("--gen-tokens", type=int, default=50)
+    ap.add_argument("--prefill-chunk", type=int, default=CHUNK,
+                    help="engine batched prefill chunk size passed as --prefill-chunk (default 128)")
+    ap.add_argument("--run-decode-ablation", action="store_true", default=False,
+                    help="opt-in: run Check 7 (18-run 4K decode ablation); skipped by default")
     args = ap.parse_args()
     args.host_bin = os.path.abspath(args.host_bin)
     args.engine_dir = os.path.abspath(args.engine_dir)
@@ -283,7 +287,10 @@ def main():
     os.makedirs(dump_dir, exist_ok=True)
     budget = Budget(args.budget_min)
     G = args.gen_tokens
-    summary = {"provenance": PROV, "provenance_note": "virtualized GitHub-hosted Apple Silicon runner; NOT bare-metal MEASURED_M1",
+    if not (1 <= args.prefill_chunk <= 4096):
+        log(f"[ERROR] --prefill-chunk must be in 1..4096, got {args.prefill_chunk}")
+        sys.exit(2)
+    summary = {"prefill_chunk": None, "run_decode_ablation": None, "provenance": PROV, "provenance_note": "virtualized GitHub-hosted Apple Silicon runner; NOT bare-metal MEASURED_M1",
                "models": {}, "bat_vs_seq": [], "logit_parity": [], "qwen3_teacher_forced": [], "qwen3_free_greedy": [],
                "h2h": [], "notes": []}
 
@@ -297,6 +304,9 @@ def main():
         mlx_ver, mlxlm_ver = "unknown", getattr(mlx_lm, "__version__", "unknown")
     log(f"VERSIONS|mlx={mlx_ver}|mlx_lm={mlxlm_ver}|python={platform.python_version()}|numpy={np.__version__}|mlx_default_device={mx.default_device()}|provenance={PROV}")
     summary["versions"] = {"mlx": mlx_ver, "mlx_lm": mlxlm_ver}
+    summary["prefill_chunk"] = args.prefill_chunk
+    summary["run_decode_ablation"] = bool(args.run_decode_ablation)
+    log(f"HARNESS_CONFIG|prefill_chunk={args.prefill_chunk}|run_decode_ablation={bool(args.run_decode_ablation)}|gen_tokens={G}|pairs={args.pairs}|provenance={PROV}")
 
     models = [("Qwen2.5-0.5B-Instruct-4bit", os.path.abspath(args.qwen25_dir)),
               ("Qwen3-0.6B-4bit", os.path.abspath(args.qwen3_dir))]
@@ -324,15 +334,15 @@ def main():
     bat_gen = {}   # (name, ctx) -> engine batched free-running greedy ids
     seq_gen = {}
 
-    # ================ CHECK 2: batched (C=64) vs sequential parity ======================
-    log("\n===== CHECK 2: engine batched (C=64) vs sequential_token_by_token prefill parity (fp16 KV, split_kv=auto, max_new=50) =====")
+    # ================ CHECK 2: batched (C=128) vs sequential parity ======================
+    log("\n===== CHECK 2: engine batched (C=128) vs sequential_token_by_token prefill parity (fp16 KV, split_kv=auto, max_new=50) =====")
     for name, ckpt in models:
         for ctx in CTXS:
             pr = prompts[name][ctx]
             tag = f"{name}_ctx{ctx}"
             db = os.path.join(dump_dir, f"bat_{tag}_step0.bin")
             ds = os.path.join(dump_dir, f"seq_{tag}_step0.bin")
-            rb = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, dump=db, prefill_mode="batched", prefill_chunk=CHUNK, timeout=1800)
+            rb = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, dump=db, prefill_mode="batched", prefill_chunk=args.prefill_chunk, timeout=1800)
             rs = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, dump=ds, prefill_mode="sequential", timeout=2400)
             mb, ms = engine_meta(rb), engine_meta(rs)
             okb, pib = check_prompt(mb, ctx, pr["hash"])
@@ -396,8 +406,13 @@ def main():
             pr = prompts[name][ctx]
             dump = os.path.join(dump_dir, f"bat_{name}_ctx{ctx}_step0.bin")  # written by check 2
             ref, dt, kvdt = mlx_f32_step0(model_f32, mx, pr["ids"])
+            ref = np.asarray(ref, dtype=np.float32)
+            mlx_ref_path = os.path.join(dump_dir, f"mlx_f32_{name}_ctx{ctx}_step0.npy")
+            np.save(mlx_ref_path, ref)
+            log(f"BP_LOGIT_F32_ARCHIVE|model={name}|ctx={ctx}|mlx_f32_step0_file=logits/{os.path.basename(mlx_ref_path)}|shape={tuple(ref.shape)}|dtype={ref.dtype}"
+                f"|engine_step0_file=logits/{os.path.basename(dump)}|prompt_ids_hash={pr['hash']}")
             if not os.path.exists(dump):
-                r = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", 1, dump=dump, prefill_mode="batched", timeout=1800)
+                r = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", 1, dump=dump, prefill_mode="batched", prefill_chunk=args.prefill_chunk, timeout=1800)
             row = {"model": name, "ctx": ctx, "mlx_logits_dtype": dt, "mlx_f32_kv_dtype": kvdt, "expected_hash": pr["hash"]}
             if not os.path.exists(dump):
                 row["status"] = "ENGINE_ERROR"
@@ -413,7 +428,9 @@ def main():
             row.update({"rel_l2": rel, "max_abs": mxa, "engine_top1": t_e, "mlx_f32_top1": t_m, "top1_match": t_e == t_m,
                         "status": status, "finite": finite, "vocab": int(eng.size), "prompt_ok": b2.get("prompt_ok_batched"),
                         "prompt_ids_hash": pr["hash"], "engine_prefill_mode": b2.get("batched_prefill_mode"),
-                        "engine_prefill_chunk_size": b2.get("batched_prefill_chunk_size")})
+                        "engine_prefill_chunk_size": b2.get("batched_prefill_chunk_size"),
+                        "mlx_f32_step0_file": f"logits/{os.path.basename(mlx_ref_path)}",
+                        "engine_step0_file": f"logits/{os.path.basename(dump)}"})
             summary["logit_parity"].append(row)
             log(f"BP_LOGIT_F32|model={name}|ctx={ctx}|engine=batched_chunked(chunk={b2.get('batched_prefill_chunk_size')}),kv_dtype:FP16,split_kv:auto|ref=mlx-lm_float32(logits_dtype={dt},kv={kvdt})"
                 f"|vocab={eng.size}|rel_l2={rel:.6e}|max_abs={mxa:.6e}|engine_top1={t_e}|mlx_f32_top1={t_m}|top1_match={t_e == t_m}|limit=0.005(rel_l2)|status={status}"
@@ -422,7 +439,7 @@ def main():
         # ---- CHECK 4: Qwen3 teacher-forced same-token parity vs mlx-lm float32 ----
         mlx_f32_gen = {}
         if name == "Qwen3-0.6B-4bit":
-            log("\n===== CHECK 4: Qwen3-0.6B 50-step teacher-forced same-token parity, engine batched (C=64) vs mlx-lm float32 =====")
+            log("\n===== CHECK 4: Qwen3-0.6B 50-step teacher-forced same-token parity, engine batched (C=128) vs mlx-lm float32 =====")
             for ctx in [2048, 4096]:
                 pr = prompts[name][ctx]
                 g = mlx_prefill_decode(model_f32, mx, pr["ids"], G, want_logits=True)
@@ -436,7 +453,7 @@ def main():
                 tf_dump = os.path.join(dump_dir, f"qwen3_tf50_{ctx}_logits.bin")
                 np.save(os.path.join(dump_dir, f"qwen3_tf50_{ctx}_mlx_f32_logits.npy"), mlx_rows)
                 log(f"TF_MLX_F32|model={name}|ctx={ctx}|mlx_f32_greedy_n={len(tf_ids)}|tf_ids_hash={tf_hash}|mlx_rows_shape={tuple(mlx_rows.shape)}|mlx_kv={g['kv_dtype']}|prompt_ids_hash={pr['hash']}|tf_ids={','.join(map(str, tf_ids))}")
-                rt = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, prefill_mode="batched", prefill_chunk=CHUNK,
+                rt = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, prefill_mode="batched", prefill_chunk=args.prefill_chunk,
                                 tf_file=tf_path, tf_dump=tf_dump, timeout=1800)
                 mt = engine_meta(rt)
                 okp, pip = check_prompt(mt, ctx, pr["hash"])
@@ -479,12 +496,14 @@ def main():
                             "tf_ids_hash_match": hash_ok, "engine_tf_top1_line_consistent_with_dump": tt_ok,
                             "mlx_f32_rows_argmax_equals_tf_ids": mlx_self,
                             "finite": bool(np.all(np.isfinite(eng_rows))),
-                            "status": "OK" if (hash_ok and okp) else "CHECK_METADATA"})
+                            "n_steps": G, "steps_over_0005": [x["step"] for x in steps if not (x["rel_l2"] <= LIMIT)],
+                            "status": ("OK" if (le == G and len(steps) == G) else "FAIL") if (hash_ok and okp) else "CHECK_METADATA"})
                 summary["qwen3_teacher_forced"].append(row)
                 log(f"TF_RESULT|model={name}|ctx={ctx}|steps_le_0.005={le}/{G}|max_rel_l2={max(rels):.6e}|median_rel_l2={statistics.median(rels):.6e}"
                     f"|max_abs={row['max_abs']:.6e}|top1_matches={t1m}/{G}|first_top1_diff_step={first_diff}|tf_ids_hash={tf_hash}|engine_tf_ids_hash={mt.get('tf_ids_hash')}|tf_ids_hash_match={hash_ok}"
                     f"|prompt_ok={okp}|{pip}|engine_prefill_mode={mt.get('prefill_mode')}|engine_prefill_chunk_size={mt.get('prefill_chunk_size')}"
-                    f"|engine_tf_top1_line_consistent_with_dump={tt_ok}|mlx_f32_rows_argmax_equals_tf_ids={mlx_self}|finite={row['finite']}|provenance={PROV}")
+                    f"|engine_tf_top1_line_consistent_with_dump={tt_ok}|mlx_f32_rows_argmax_equals_tf_ids={mlx_self}|finite={row['finite']}"
+                    f"|steps_over_0.005={row['steps_over_0005']}|gate=steps_le_0.005=={G}|status={row['status']}|provenance={PROV}")
                 log("TF_STEP|model|ctx|step|fed_token|rel_l2|max_abs|engine_top1|mlx_f32_top1|top1_match")
                 for x in steps:
                     log(f"TF_STEP|{name}|{ctx}|{x['step']}|{x['fed_token']}|{x['rel_l2']:.6e}|{x['max_abs']:.6e}|{x['engine_top1']}|{x['mlx_f32_top1']}|{x['top1_match']}")
@@ -523,7 +542,7 @@ def main():
         for ctx in CTXS:
             pr = prompts[name][ctx]
             pairs = args.pairs
-            rw = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", timeout=2400)
+            rw = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", prefill_chunk=args.prefill_chunk, timeout=2400)
             mlx_prefill_decode(model_def, mx, pr["ids"], G)
             okw, _ = check_prompt(engine_meta(rw), ctx, pr["hash"])
             log(f"P2_WARMUP|model={name}|ctx={ctx}|engine_rc={rw['rc']}|engine_prompt_ok={okw}|gen_tokens={G}|proc_wall_s={rw['proc_wall_s']:.1f}")
@@ -533,7 +552,7 @@ def main():
                 orders.append("engine->mlx" if engine_first else "mlx->engine")
 
                 def do_engine():
-                    return run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", timeout=2400)
+                    return run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", prefill_chunk=args.prefill_chunk, timeout=2400)
 
                 def do_mlx():
                     return mlx_prefill_decode(model_def, mx, pr["ids"], G)
@@ -606,7 +625,7 @@ def main():
     for name, ckpt in models:
         ctx = 4096
         pr = prompts[name][ctx]
-        rp = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", prefill_chunk=CHUNK,
+        rp = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", prefill_chunk=args.prefill_chunk,
                         profile=True, timeout=2400)
         j = rp["json"] or {}
         ok, pinfo = check_prompt(engine_meta(rp), ctx, pr["hash"])
@@ -635,18 +654,23 @@ def main():
                     log(f"KP_ROW|model={name}|ctx={ctx}|phase={phase}|{bname}|gpu_ms={b.get('gpu_ms')}|pct={b.get('pct')}|wall_ms={b.get('wall_ms')}|calls={b.get('calls')}|PROFILED_CB_SPLIT (not for wall-speed headline)")
 
     # ================ CHECK 7: 4K decode ablation fp32/split0 vs fp16/split0 vs fp16/split-auto ======
-    log("\n===== CHECK 7: 4K decode ablation (batched C=64 prefill, max_new=50, 1 warm-up + 3 measured runs per config, unprofiled) =====")
     summary["decode_ablation_4k"] = []
-    for name, ckpt in models:
+    if not args.run_decode_ablation:
+        summary["decode_ablation_4k_status"] = "SKIPPED (opt-in --run-decode-ablation not passed)"
+        log("\n===== CHECK 7: 4K decode ablation SKIPPED (opt-in --run-decode-ablation not passed; completed on run 51650138707) =====")
+    else:
+        summary["decode_ablation_4k_status"] = "RUN"
+        log("\n===== CHECK 7: 4K decode ablation (batched C=128 prefill, max_new=50, 1 warm-up + 3 measured runs per config, unprofiled) =====")
+    for name, ckpt in (models if args.run_decode_ablation else []):
         ctx = 4096
         pr = prompts[name][ctx]
         cfg_rows = {}
         for cfg, kv, split in [("fp32/split0", "fp32", "0"), ("fp16/split0", "fp16", "0"), ("fp16/split-auto", "fp16", "auto")]:
-            rw = run_engine(args, ckpt, pr["file"], ctx, kv, split, G, warmup=1, prefill_mode="batched", prefill_chunk=CHUNK, timeout=2400)
+            rw = run_engine(args, ckpt, pr["file"], ctx, kv, split, G, warmup=1, prefill_mode="batched", prefill_chunk=args.prefill_chunk, timeout=2400)
             log(f"ABL4K_WARMUP|model={name}|ctx={ctx}|cfg={cfg}|rc={rw['rc']}|proc_wall_s={rw['proc_wall_s']:.1f}")
             runs = []
             for rep in range(3):
-                r = run_engine(args, ckpt, pr["file"], ctx, kv, split, G, warmup=1, prefill_mode="batched", prefill_chunk=CHUNK, timeout=2400)
+                r = run_engine(args, ckpt, pr["file"], ctx, kv, split, G, warmup=1, prefill_mode="batched", prefill_chunk=args.prefill_chunk, timeout=2400)
                 j = engine_meta(r)
                 ok, pinfo = check_prompt(j, ctx, pr["hash"])
                 rr = {"rep": rep, "rc": r["rc"], "prompt_ok": ok, "kv_dtype": j.get("kv_dtype"), "split_kv": j.get("split_kv"), "split_kv_eff": j.get("split_kv_eff"),
@@ -689,7 +713,7 @@ def main():
                 log(f"ABL4K_GREEDY|model={name}|ctx={ctx}|{names_cfg[i]}_vs_{names_cfg[k]}|match={m}/{n}|first_div={fd}")
 
     # ---------------- final tables ---------------------------------------------------
-    log("\n===== FINAL TABLE: CHECK 2 batched (C=64) vs sequential parity =====")
+    log("\n===== FINAL TABLE: CHECK 2 batched (C=128) vs sequential parity =====")
     log("model | ctx | step0 rel_l2 | max_abs | top1 bat/seq | greedy match | first_div | status | bat mode/chunk | seq mode/chunk | bat prefill ms | seq prefill ms | prompt_ids_hash")
     for r in summary["bat_vs_seq"]:
         if "rel_l2" in r:
@@ -718,6 +742,8 @@ def main():
             a, b, c = r[ew], r[eg], r[mk]
             log(f"{r['model']} | {r['ctx']} | {phase} | {fmt(a['median'])} [{fmt(a['min'])}-{fmt(a['max'])}] | {fmt(b['median'])} [{fmt(b['min'])}-{fmt(b['max'])}] | {fmt(c['median'])} [{fmt(c['min'])}-{fmt(c['max'])}] | {fmt(r[ems]['median'], 3)} | {fmt(r[mms]['median'], 3)} | {r['engine_kv']} | {r['mlx_kv_dtype']} | {r['engine_prefill_mode']} | {r['mlx_prefill_mode']} | {r['pairs']}")
     log("\n===== FINAL TABLE: CHECK 7 4K decode ablation (median [min-max], 3 measured runs) =====")
+    if not args.run_decode_ablation:
+        log("SKIPPED (opt-in --run-decode-ablation not passed)")
     log("model | cfg | decode wall tok/s | decode gpu tok/s | decode wall ms/tok | all_ok")
     for r in summary["decode_ablation_4k"]:
         d = r["decode_wall_tok_s"]; g_ = r["decode_gpu_tok_s"]; m_ = r["decode_wall_ms_tok"]
@@ -741,8 +767,10 @@ def main():
     if len(tf_rows) != 2:
         failures.append(f"check4 incomplete rows={len(tf_rows)}")
     for r in tf_rows:
-        if "steps_le_0005" not in r or r.get("status") != "OK" or not r.get("tf_ids_hash_match"):
-            failures.append(f"check4 ctx={r['ctx']} status={r.get('status')}")
+        if ("steps_le_0005" not in r or r.get("steps_le_0005") != G or r.get("status") != "OK"
+                or not r.get("tf_ids_hash_match") or not r.get("prompt_ok")):
+            failures.append(f"check4 ctx={r['ctx']} status={r.get('status')} steps_le_0.005={r.get('steps_le_0005')}/{G}"
+                            f" steps_over_0.005={r.get('steps_over_0005')} (gate: every step rel_l2 <= 0.005)")
     summary["failures"] = failures
     summary["exit_code"] = 1 if failures else 0
     summary["elapsed_s"] = budget.elapsed()

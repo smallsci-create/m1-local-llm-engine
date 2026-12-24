@@ -1923,7 +1923,7 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                 [enc dispatchThreadgroups:MTLSizeMake(n_h + n_kv, C, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                // 4. Batched Causal GQA Attention (0..pos0+t, FP32 online softmax)
+                // 4. Batched Causal GQA Attention (FlashAttention 2D KV-tiled, BQ=16, FP32 online softmax)
                 const PrefillAttnParams ap{n_h, n_kv, hd, pos0, C, max_seq, attn_scale, 0u};
                 [enc setComputePipelineState:(kv_fmt == E2eKvFormat::FP16) ? psoAttnBatchF16 : psoAttnBatchF32];
                 [enc setBuffer:bQRot_c offset:0 atIndex:0];
@@ -1931,7 +1931,7 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                 [enc setBuffer:ml.v_cache offset:0 atIndex:2];
                 [enc setBuffer:bAttnCtx_c offset:0 atIndex:3];
                 [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(n_h, C, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((C + 15u) / 16u, n_h, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 // 5. Output projection GEMM
@@ -2392,7 +2392,7 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                 [enc setBuffer:ml.v_cache offset:0 atIndex:2];
                 [enc setBuffer:bAttnCtx_c offset:0 atIndex:3];
                 [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(n_h, C, 1)
+                [enc dispatchThreadgroups:MTLSizeMake((C + 15u) / 16u, n_h, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             });
 
@@ -2797,7 +2797,7 @@ int main(int argc, const char* argv[]) {
     int32_t split_kv_mode = 0;
     std::string split_kv_label = "0";
     PrefillMode prefill_mode_req = PrefillMode::BATCHED_CHUNKED;
-    uint32_t prefill_chunk_req = 64u;
+    uint32_t prefill_chunk_req = 128u;
     SafetensorsLoadOptions load_opts = default_safetensors_load_options();
     std::string teacher_force_csv;
     std::string teacher_force_file;
@@ -3017,6 +3017,7 @@ int main(int argc, const char* argv[]) {
         id<MTLComputePipelineState> psoPfQkNorm   = make_pipeline(device, prefillLib, "qk_norm_batch_f16");
         id<MTLComputePipelineState> psoPfRopeF16  = make_pipeline(device, prefillLib, "rope_kv_append_batch_f16");
         id<MTLComputePipelineState> psoPfAttnF16  = make_pipeline(device, prefillLib, "prefill_causal_attn_f16");
+        id<MTLComputePipelineState> psoPfAttnF32  = make_pipeline(device, prefillLib, "prefill_causal_attn_f32");
         id<MTLComputePipelineState> psoPfSwiglu   = make_pipeline(device, prefillLib, "swiglu_batch_f16");
 
         std::mt19937 rng(20261223u);
@@ -3874,7 +3875,7 @@ int main(int argc, const char* argv[]) {
                 [e setBuffer:bQr offset:0 atIndex:0]; [e setBuffer:bKc offset:0 atIndex:1];
                 [e setBuffer:bVc offset:0 atIndex:2]; [e setBuffer:bOut offset:0 atIndex:3];
                 [e setBytes:&ap length:sizeof(ap) atIndex:4];
-                [e dispatchThreadgroups:MTLSizeMake(nh, C, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e dispatchThreadgroups:MTLSizeMake((C + 15u) / 16u, nh, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
                 [e setComputePipelineState:psoPfSwiglu];
                 [e setBuffer:bG offset:0 atIndex:0]; [e setBuffer:bU offset:0 atIndex:1];
@@ -3899,6 +3900,142 @@ int main(int argc, const char* argv[]) {
             all_ok &= ok;
             std::printf("[%s] Prefill qk_norm+rope_f16+causal_attn_f16+swiglu (C=%u, pos0=%u, GQA %u/%u, hd=%u) | attn relL2=%.2e | swiglu relL2=%.2e\n",
                         ok ? "PASS" : "FAIL", C, pos0, nh, nkv, hd, e_attn.rel_l2, e_sw.rel_l2);
+        }
+
+        // Isolated kernel-level self-test for FlashAttention 2D KV-tiled prefill_causal_attn_f16
+        // Covers Qwen2.5-0.5B (14/2, hd=64) and Qwen3-0.6B (16/8, hd=128) GQA geometries,
+        // non-tile-multiple C=37 and tile-multiple C=64, pos0=0 and pos0=137,
+        // with sentinel + guard tail verification against sim_prefill_causal_attn_f16.
+        {
+            struct AttnCase { uint32_t nh, nkv, hd, C, pos0; };
+            const AttnCase f16_cases[] = {
+                {14u, 2u,  64u, 37u,   0u},
+                {14u, 2u,  64u, 37u, 137u},
+                {14u, 2u,  64u, 64u,   0u},
+                {14u, 2u,  64u, 64u, 137u},
+                {16u, 8u, 128u, 37u,   0u},
+                {16u, 8u, 128u, 37u, 137u},
+                {16u, 8u, 128u, 64u,   0u},
+                {16u, 8u, 128u, 64u, 137u},
+            };
+            const uint32_t guard_elems = 256u;
+            const uint16_t kSentinel   = static_cast<uint16_t>(0x7E55u);
+            for (const AttnCase& ac : f16_cases) {
+                const uint32_t max_seq = ac.pos0 + ac.C + 16u;
+                const float scale = 1.0f / std::sqrt(static_cast<float>(ac.hd));
+                const size_t q_elems   = static_cast<size_t>(ac.C) * ac.nh * ac.hd;
+                const size_t kv_elems  = static_cast<size_t>(ac.nkv) * max_seq * ac.hd;
+                const size_t out_elems = q_elems;
+
+                std::vector<float> q_rot(q_elems), k_f32(kv_elems), v_f32(kv_elems);
+                fill_random(q_rot, rng, 0.7f);
+                fill_random(k_f32, rng, 0.7f);
+                fill_random(v_f32, rng, 0.7f);
+                auto k_h = vec_f32_to_f16(k_f32);
+                auto v_h = vec_f32_to_f16(v_f32);
+                std::vector<uint16_t> out_init(out_elems + guard_elems, kSentinel);
+
+                const PrefillAttnParams ap{ac.nh, ac.nkv, ac.hd, ac.pos0, ac.C, max_seq, scale, 0u};
+                id<MTLBuffer> bQr  = [device newBufferWithBytes:q_rot.data() length:q_elems * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bKc  = [device newBufferWithBytes:k_h.data() length:kv_elems * 2u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bVc  = [device newBufferWithBytes:v_h.data() length:kv_elems * 2u options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bOut = [device newBufferWithBytes:out_init.data() length:(out_elems + guard_elems) * 2u options:MTLResourceStorageModeShared];
+
+                double us = 0.0;
+                @autoreleasepool {
+                    us = benchmark_dispatches(queue, 1, 5, ^(id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:psoPfAttnF16];
+                        [e setBuffer:bQr offset:0 atIndex:0];
+                        [e setBuffer:bKc offset:0 atIndex:1];
+                        [e setBuffer:bVc offset:0 atIndex:2];
+                        [e setBuffer:bOut offset:0 atIndex:3];
+                        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((ac.C + 15u) / 16u, ac.nh, 1)
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                }
+
+                std::vector<uint16_t> out_gpu_full(out_elems + guard_elems), out_cpu(out_elems);
+                std::memcpy(out_gpu_full.data(), [bOut contents], (out_elems + guard_elems) * 2u);
+                sim_prefill_causal_attn_f16(q_rot.data(), k_h.data(), v_h.data(), out_cpu.data(), ap);
+
+                size_t unwritten = 0u, nonfinite = 0u, oob_writes = 0u;
+                for (size_t i = 0; i < out_elems; ++i) {
+                    if (out_gpu_full[i] == kSentinel && out_cpu[i] != kSentinel) ++unwritten;
+                    if (!std::isfinite(f16_to_f32(out_gpu_full[i]))) ++nonfinite;
+                }
+                for (size_t i = out_elems; i < out_elems + guard_elems; ++i) {
+                    if (out_gpu_full[i] != kSentinel) ++oob_writes;
+                }
+                std::vector<uint16_t> out_gpu(out_gpu_full.begin(), out_gpu_full.begin() + static_cast<ptrdiff_t>(out_elems));
+                auto err = compute_error(vec_f16_to_f32(out_gpu).data(), vec_f16_to_f32(out_cpu).data(), out_elems);
+                bool ok = (unwritten == 0u) && (oob_writes == 0u) && (nonfinite == 0u) && (err.rel_l2 < 1e-3);
+                all_ok &= ok;
+                std::printf("[%s] Prefill FlashAttn f16 (GQA %u/%u, hd=%u, C=%u, pos0=%u) | max=%.2e relL2=%.2e | unwritten=%zu oob=%zu nonfin=%zu | %.1f us/call\n",
+                            ok ? "PASS" : "FAIL", ac.nh, ac.nkv, ac.hd, ac.C, ac.pos0,
+                            err.max_abs, err.rel_l2, unwritten, oob_writes, nonfinite, us);
+            }
+
+            // Isolated self-test for FlashAttention 2D KV-tiled prefill_causal_attn_f32
+            const AttnCase f32_cases[] = {
+                {14u, 2u,  64u, 37u,   0u},
+                {14u, 2u,  64u, 64u, 137u},
+                {16u, 8u, 128u, 37u,   0u},
+                {16u, 8u, 128u, 64u, 137u},
+            };
+            for (const AttnCase& ac : f32_cases) {
+                const uint32_t max_seq = ac.pos0 + ac.C + 16u;
+                const float scale = 1.0f / std::sqrt(static_cast<float>(ac.hd));
+                const size_t q_elems   = static_cast<size_t>(ac.C) * ac.nh * ac.hd;
+                const size_t kv_elems  = static_cast<size_t>(ac.nkv) * max_seq * ac.hd;
+                const size_t out_elems = q_elems;
+
+                std::vector<float> q_rot(q_elems), k_f32(kv_elems), v_f32(kv_elems);
+                fill_random(q_rot, rng, 0.7f);
+                fill_random(k_f32, rng, 0.7f);
+                fill_random(v_f32, rng, 0.7f);
+                std::vector<uint16_t> out_init(out_elems + guard_elems, kSentinel);
+
+                const PrefillAttnParams ap{ac.nh, ac.nkv, ac.hd, ac.pos0, ac.C, max_seq, scale, 0u};
+                id<MTLBuffer> bQr  = [device newBufferWithBytes:q_rot.data() length:q_elems * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bKc  = [device newBufferWithBytes:k_f32.data() length:kv_elems * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bVc  = [device newBufferWithBytes:v_f32.data() length:kv_elems * sizeof(float) options:MTLResourceStorageModeShared];
+                id<MTLBuffer> bOut = [device newBufferWithBytes:out_init.data() length:(out_elems + guard_elems) * 2u options:MTLResourceStorageModeShared];
+
+                double us = 0.0;
+                @autoreleasepool {
+                    us = benchmark_dispatches(queue, 1, 5, ^(id<MTLComputeCommandEncoder> e) {
+                        [e setComputePipelineState:psoPfAttnF32];
+                        [e setBuffer:bQr offset:0 atIndex:0];
+                        [e setBuffer:bKc offset:0 atIndex:1];
+                        [e setBuffer:bVc offset:0 atIndex:2];
+                        [e setBuffer:bOut offset:0 atIndex:3];
+                        [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                        [e dispatchThreadgroups:MTLSizeMake((ac.C + 15u) / 16u, ac.nh, 1)
+                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                    });
+                }
+
+                std::vector<uint16_t> out_gpu_full(out_elems + guard_elems), out_cpu(out_elems);
+                std::memcpy(out_gpu_full.data(), [bOut contents], (out_elems + guard_elems) * 2u);
+                sim_prefill_causal_attn_f32(q_rot.data(), k_f32.data(), v_f32.data(), out_cpu.data(), ap);
+
+                size_t unwritten = 0u, nonfinite = 0u, oob_writes = 0u;
+                for (size_t i = 0; i < out_elems; ++i) {
+                    if (out_gpu_full[i] == kSentinel && out_cpu[i] != kSentinel) ++unwritten;
+                    if (!std::isfinite(f16_to_f32(out_gpu_full[i]))) ++nonfinite;
+                }
+                for (size_t i = out_elems; i < out_elems + guard_elems; ++i) {
+                    if (out_gpu_full[i] != kSentinel) ++oob_writes;
+                }
+                std::vector<uint16_t> out_gpu(out_gpu_full.begin(), out_gpu_full.begin() + static_cast<ptrdiff_t>(out_elems));
+                auto err = compute_error(vec_f16_to_f32(out_gpu).data(), vec_f16_to_f32(out_cpu).data(), out_elems);
+                bool ok = (unwritten == 0u) && (oob_writes == 0u) && (nonfinite == 0u) && (err.rel_l2 < 1e-3);
+                all_ok &= ok;
+                std::printf("[%s] Prefill FlashAttn f32 (GQA %u/%u, hd=%u, C=%u, pos0=%u) | max=%.2e relL2=%.2e | unwritten=%zu oob=%zu nonfin=%zu | %.1f us/call\n",
+                            ok ? "PASS" : "FAIL", ac.nh, ac.nkv, ac.hd, ac.C, ac.pos0,
+                            err.max_abs, err.rel_l2, unwritten, oob_writes, nonfinite, us);
+            }
         }
 
         std::printf("\nOverall GPU-vs-CPU Verification: %s\n", all_ok ? "ALL PASSED" : "FAILED");
