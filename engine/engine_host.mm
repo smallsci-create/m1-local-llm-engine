@@ -1403,37 +1403,47 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                      id<MTLCommandQueue> queue,
                      const std::string& checkpoint_dir,
                      const std::string& prompt_ids_csv,
+                     const std::string& prompt_ids_file,
                      uint32_t max_new_tokens,
+                     uint32_t prefill_len,
+                     bool prefill_len_set,
+                     const std::string& kv_dtype_str,
+                     int32_t split_kv_mode,
+                     const std::string& split_kv_label,
+                     const SafetensorsLoadOptions& load_opts,
+                     bool emit_json,
                      const std::string& dump_logits_path,
                      bool eos_stop,
                      uint32_t warmup_runs,
                      const std::string& teacher_force_csv,
                      const std::string& dump_step_logits_path) {
-    std::vector<uint32_t> prompt_ids;
-    {
-        std::stringstream ss(prompt_ids_csv);
-        std::string item;
-        while (std::getline(ss, item, ',')) {
-            if (item.empty()) continue;
-            char* endp = nullptr;
-            const unsigned long val = std::strtoul(item.c_str(), &endp, 10);
-            if (!endp || *endp != '\0') {
-                std::fprintf(stderr, "[ERROR] invalid prompt token id: '%s'\n", item.c_str());
-                return 1;
-            }
-            prompt_ids.push_back(static_cast<uint32_t>(val));
-        }
-    }
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "[ERROR] --prompt-ids must contain at least one token id\n");
+    E2eKvFormat kv_fmt = E2eKvFormat::FP32;
+    if (kv_dtype_str == "fp32" || kv_dtype_str == "FP32" || kv_dtype_str.empty()) {
+        kv_fmt = E2eKvFormat::FP32;
+    } else if (kv_dtype_str == "fp16" || kv_dtype_str == "FP16") {
+        kv_fmt = E2eKvFormat::FP16;
+    } else {
+        std::fprintf(stderr, "[ERROR] --kv-dtype must be fp32 or fp16 for Metal E2E (got '%s')\n", kv_dtype_str.c_str());
         return 1;
     }
+
+    std::vector<uint32_t> prompt_ids;
+    std::string prompt_source;
+    {
+        std::string perr;
+        if (!resolve_e2e_prompt_ids(prompt_ids_csv, prompt_ids_file, prefill_len_set, prefill_len,
+                                    prompt_ids, prompt_source, perr)) {
+            std::fprintf(stderr, "[ERROR] %s\n", perr.c_str());
+            return 1;
+        }
+    }
+    const std::string prompt_ids_hash = fnv1a64_prompt_ids_hex(prompt_ids);
 
     const uint32_t max_seq = static_cast<uint32_t>(prompt_ids.size()) + max_new_tokens + 16u;
     E2eQ4Model model;
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();
-    if (!model.load(checkpoint_dir, max_seq, E2eKvFormat::FP32, err)) {
+    if (!model.load(checkpoint_dir, max_seq, kv_fmt, err, load_opts, split_kv_mode)) {
         std::fprintf(stderr, "[ERROR] Metal E2E model load failed: %s\n", err.c_str());
         return 1;
     }
@@ -1447,15 +1457,20 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     id<MTLLibrary> gemvLib = compile_library(device, "q4_gemv_apple7.metal");
     id<MTLLibrary> opsLib  = compile_library(device, "decode_ops_apple7.metal");
 
-    id<MTLComputePipelineState> psoGemv     = make_pipeline(device, gemvLib, "q4_g64_gemv_f16");
-    id<MTLComputePipelineState> psoGemvBias = make_pipeline(device, gemvLib, "q4_g64_gemv_bias_f16");
-    id<MTLComputePipelineState> psoGemvF32  = make_pipeline(device, gemvLib, "q4_g64_gemv_f32");
-    id<MTLComputePipelineState> psoRmsNorm  = make_pipeline(device, opsLib,  "rmsnorm_f16_f32");
-    id<MTLComputePipelineState> psoSiluMul  = make_pipeline(device, opsLib,  "silu_mul_f16");
-    id<MTLComputePipelineState> psoAddRes   = make_pipeline(device, opsLib,  "add_residual_f16");
-    id<MTLComputePipelineState> psoRopeF32  = make_pipeline(device, opsLib,  "rope_kv_append_f32");
-    id<MTLComputePipelineState> psoAttnF32  = make_pipeline(device, opsLib,  "decode_attn_f32");
-    id<MTLComputePipelineState> psoQkNorm   = make_pipeline(device, opsLib,  "qk_rmsnorm_f16");
+    id<MTLComputePipelineState> psoGemv         = make_pipeline(device, gemvLib, "q4_g64_gemv_f16");
+    id<MTLComputePipelineState> psoGemvBias     = make_pipeline(device, gemvLib, "q4_g64_gemv_bias_f16");
+    id<MTLComputePipelineState> psoGemvF32      = make_pipeline(device, gemvLib, "q4_g64_gemv_f32");
+    id<MTLComputePipelineState> psoRmsNorm      = make_pipeline(device, opsLib,  "rmsnorm_f16_f32");
+    id<MTLComputePipelineState> psoSiluMul      = make_pipeline(device, opsLib,  "silu_mul_f16");
+    id<MTLComputePipelineState> psoAddRes       = make_pipeline(device, opsLib,  "add_residual_f16");
+    id<MTLComputePipelineState> psoRopeF32      = make_pipeline(device, opsLib,  "rope_kv_append_f32");
+    id<MTLComputePipelineState> psoRopeF16      = make_pipeline(device, opsLib,  "rope_kv_append_f16");
+    id<MTLComputePipelineState> psoAttnF32      = make_pipeline(device, opsLib,  "decode_attn_f32");
+    id<MTLComputePipelineState> psoAttnF16      = make_pipeline(device, opsLib,  "decode_attn_f16");
+    id<MTLComputePipelineState> psoAttnF32Split = make_pipeline(device, opsLib,  "decode_attn_f32_split");
+    id<MTLComputePipelineState> psoAttnF16Split = make_pipeline(device, opsLib,  "decode_attn_f16_split");
+    id<MTLComputePipelineState> psoAttnReduce   = make_pipeline(device, opsLib,  "decode_attn_reduce");
+    id<MTLComputePipelineState> psoQkNorm       = make_pipeline(device, opsLib,  "qk_rmsnorm_f16");
 
     const uint32_t D      = model.cfg.hidden_size;
     const uint32_t n_L    = model.cfg.num_hidden_layers;
@@ -1479,7 +1494,9 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         return b;
     };
 
-    const size_t kv_bytes = static_cast<size_t>(n_kv) * max_seq * hd * sizeof(float);
+    const size_t kv_elem_bytes = (kv_fmt == E2eKvFormat::FP16) ? sizeof(uint16_t) : sizeof(float);
+    const size_t kv_bytes = static_cast<size_t>(n_kv) * max_seq * hd * kv_elem_bytes;
+    const size_t total_kv_bytes = 2u * static_cast<size_t>(n_L) * kv_bytes;
     std::vector<MetalLayerBuffers> mlayers(n_L);
     for (uint32_t l = 0; l < n_L; ++l) {
         const E2eLayerWeights& lw = model.layers[l];
@@ -1513,6 +1530,9 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     id<MTLBuffer> bK       = mkEmpty(kv_dim * 2u);
     id<MTLBuffer> bV       = mkEmpty(kv_dim * 2u);
     id<MTLBuffer> bQRot    = mkEmpty(q_dim * sizeof(float));
+    id<MTLBuffer> bAttnPm  = mkEmpty(static_cast<size_t>(n_h) * A7_ATTN_MAX_SPLITS * sizeof(float));
+    id<MTLBuffer> bAttnPl  = mkEmpty(static_cast<size_t>(n_h) * A7_ATTN_MAX_SPLITS * sizeof(float));
+    id<MTLBuffer> bAttnPo  = mkEmpty(static_cast<size_t>(n_h) * A7_ATTN_MAX_SPLITS * hd * sizeof(float));
     id<MTLBuffer> bAttnCtx = mkEmpty(q_dim * 2u);
     id<MTLBuffer> bOOut    = mkEmpty(D * 2u);
     id<MTLBuffer> bGate    = mkEmpty(inter * 2u);
@@ -1522,16 +1542,27 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     id<MTLBuffer> bLogits  = mkEmpty(V * sizeof(float));
 
     std::printf("====================================================================================================\n");
-    std::printf(" Apple7 M1 Metal Decode Engine — Real-Weight E2E Forward & Greedy Decode (CI_MEASURED_M1, FP32 KV)\n");
+    std::printf(" Apple7 M1 Metal Decode Engine — Real-Weight E2E Forward & Greedy Decode (CI_MEASURED_M1, %s KV, split_kv=%s)\n",
+                e2e_kv_format_name(kv_fmt), split_kv_label.c_str());
     std::printf("====================================================================================================\n");
     std::printf(" GPU Device   : %s\n", [[device name] UTF8String]);
     std::printf(" Checkpoint   : %s\n", checkpoint_dir.c_str());
     std::printf(" Architecture : model_type=%s | L=%u | d=%u | inter=%u | heads=%u/%u (hd=%u) | vocab=%u\n",
                 model.cfg.model_type.c_str(), n_L, D, inter, n_h, n_kv, hd, V);
-    std::printf(" Quant & KV   : Q%u_G%u | packed_Q4=%.2f MiB | kv_fmt=FP32 | tied_lm_head=%s | load=%.1f ms\n",
+    std::printf(" Quant & KV   : Q%u_G%u | packed_Q4=%.2f MiB | kv_dtype=%s | split_kv=%s | kv_bytes=%.2f MiB | tied_lm_head=%s | load=%.1f ms\n",
                 model.cfg.quant_bits, model.cfg.quant_group_size,
                 static_cast<double>(model.total_packed_q4_bytes) / (1024.0 * 1024.0),
+                e2e_kv_format_name(kv_fmt), split_kv_label.c_str(),
+                static_cast<double>(total_kv_bytes) / (1024.0 * 1024.0),
                 model.tied_lm_head ? "true" : "false", load_ms);
+    std::printf(" Loader I/O   : no_cache=%s (min=%llu B) | cached=%llu (%llu B) | nocache=%llu (%llu B) | peak_rss=%.2f MiB\n",
+                load_opts.no_cache ? "true" : "false",
+                static_cast<unsigned long long>(load_opts.nocache_min_bytes),
+                static_cast<unsigned long long>(model.load_io_stats.cached_reads),
+                static_cast<unsigned long long>(model.load_io_stats.cached_bytes),
+                static_cast<unsigned long long>(model.load_io_stats.nocache_reads),
+                static_cast<unsigned long long>(model.load_io_stats.nocache_bytes),
+                static_cast<double>(model.load_io_stats.peak_rss_bytes) / (1024.0 * 1024.0));
 
     auto forward_token_gpu = [&](uint32_t tok_id, uint32_t pos, bool compute_logits,
                                  double& out_gpu_ms, double& out_wall_ms) -> bool {
@@ -1604,9 +1635,9 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                         threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
                 }
 
-                // 3. RoPE + FP32 KV append
+                // 3. RoPE + KV append (FP32 or plain FP16)
                 const RopeKvParams rp{n_h, n_kv, hd, pos, max_seq, theta, 1.0f, 0u};
-                [enc setComputePipelineState:psoRopeF32];
+                [enc setComputePipelineState:(kv_fmt == E2eKvFormat::FP16) ? psoRopeF16 : psoRopeF32];
                 [enc setBuffer:bQ offset:0 atIndex:0];
                 [enc setBuffer:bK offset:0 atIndex:1];
                 [enc setBuffer:bV offset:0 atIndex:2];
@@ -1617,16 +1648,40 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                 [enc dispatchThreadgroups:MTLSizeMake(n_h + n_kv, 1, 1)
                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
 
-                // 4. FP32 online-softmax GQA decode attention
-                const DecodeAttnParams ap{n_h, n_kv, hd, pos + 1u, max_seq, 1u, attn_scale, 0u};
-                [enc setComputePipelineState:psoAttnF32];
-                [enc setBuffer:bQRot offset:0 atIndex:0];
-                [enc setBuffer:ml.k_cache offset:0 atIndex:1];
-                [enc setBuffer:ml.v_cache offset:0 atIndex:2];
-                [enc setBuffer:bAttnCtx offset:0 atIndex:3];
-                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
-                [enc dispatchThreadgroups:MTLSizeMake(n_h, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                // 4. GQA decode attention (serial or 2-stage Flash-Decoding Split-KV)
+                const uint32_t seq_len_now = pos + 1u;
+                const uint32_t eff_splits = resolve_split_kv_count(split_kv_mode, seq_len_now);
+                const DecodeAttnParams ap{n_h, n_kv, hd, seq_len_now, max_seq, eff_splits, attn_scale, 0u};
+                if (eff_splits > 1u) {
+                    [enc setComputePipelineState:(kv_fmt == E2eKvFormat::FP16) ? psoAttnF16Split : psoAttnF32Split];
+                    [enc setBuffer:bQRot offset:0 atIndex:0];
+                    [enc setBuffer:ml.k_cache offset:0 atIndex:1];
+                    [enc setBuffer:ml.v_cache offset:0 atIndex:2];
+                    [enc setBuffer:bAttnPm offset:0 atIndex:3];
+                    [enc setBuffer:bAttnPl offset:0 atIndex:4];
+                    [enc setBuffer:bAttnPo offset:0 atIndex:5];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_h, eff_splits, 1)
+                        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                    [enc setComputePipelineState:psoAttnReduce];
+                    [enc setBuffer:bAttnPm offset:0 atIndex:0];
+                    [enc setBuffer:bAttnPl offset:0 atIndex:1];
+                    [enc setBuffer:bAttnPo offset:0 atIndex:2];
+                    [enc setBuffer:bAttnCtx offset:0 atIndex:3];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_h, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+                } else {
+                    [enc setComputePipelineState:(kv_fmt == E2eKvFormat::FP16) ? psoAttnF16 : psoAttnF32];
+                    [enc setBuffer:bQRot offset:0 atIndex:0];
+                    [enc setBuffer:ml.k_cache offset:0 atIndex:1];
+                    [enc setBuffer:ml.v_cache offset:0 atIndex:2];
+                    [enc setBuffer:bAttnCtx offset:0 atIndex:3];
+                    [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_h, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
 
                 // 5. Output projection
                 encGemv(ml.o_w, bAttnCtx, bOOut, nil, D, q_dim);
@@ -1802,8 +1857,10 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         std::printf(" TF_TOP1=");
         for (size_t i = 0; i < tf_top1.size(); ++i) std::printf("%s%u", (i == 0u) ? "" : ",", tf_top1[i]);
         std::printf("\n");
-        std::printf(" M1_E2E_TF|provenance=CI_MEASURED_M1|kv_fmt=FP32|prompt_tokens=%zu|steps=%zu|vocab=%u\n",
-                    prompt_ids.size(), tf_ids.size(), V);
+        std::printf(" M1_E2E_TF|provenance=CI_MEASURED_M1|kv_fmt=%s|kv_dtype=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=sequential_token_by_token|steps=%zu|vocab=%u\n",
+                    e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt),
+                    prompt_ids.size(), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                    tf_ids.size(), V);
         return 0;
     }
 
@@ -1840,13 +1897,18 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         }
     }
 
+    const double prefill_gpu_tok_s  = (!prompt_ids.empty() && prefill_gpu_ms  > 0.0) ? (static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_gpu_ms)  : 0.0;
+    const double prefill_wall_tok_s = (!prompt_ids.empty() && prefill_wall_ms > 0.0) ? (static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_wall_ms) : 0.0;
     const double gpu_tok_s  = (decode_steps > 0u && decode_gpu_ms  > 0.0) ? (static_cast<double>(decode_steps) * 1000.0 / decode_gpu_ms)  : 0.0;
     const double wall_tok_s = (decode_steps > 0u && decode_wall_ms > 0.0) ? (static_cast<double>(decode_steps) * 1000.0 / decode_wall_ms) : 0.0;
     const double gpu_ms_tok = (decode_steps > 0u) ? (decode_gpu_ms / static_cast<double>(decode_steps)) : 0.0;
     const double wall_ms_tok = (decode_steps > 0u) ? (decode_wall_ms / static_cast<double>(decode_steps)) : 0.0;
+    const uint32_t eff_splits_end = resolve_split_kv_count(split_kv_mode, pos);
 
-    std::printf(" Prefill      : %zu prompt tokens in %.2f ms GPU / %.2f ms wall (CI_MEASURED_M1)\n",
-                prompt_ids.size(), prefill_gpu_ms, prefill_wall_ms);
+    std::printf(" Prefill      : %zu prompt tokens in %.2f ms GPU (%.2f tok/s) / %.2f ms wall (%.2f tok/s) (CI_MEASURED_M1)\n",
+                prompt_ids.size(), prefill_gpu_ms, prefill_gpu_tok_s, prefill_wall_ms, prefill_wall_tok_s);
+    std::printf(" Prompt IDs   : prompt_len=%zu | prompt_ids_hash=%s | prompt_source=%s | prefill_mode=sequential_token_by_token | kv_dtype=%s\n",
+                prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(), e2e_kv_format_name(kv_fmt));
     std::printf(" Decode       : %zu generated tokens (%u forward steps: %.2f ms/tok GPU = %.2f tok/s | %.2f ms/tok wall = %.2f tok/s, CI_MEASURED_M1)\n",
                 gen_ids.size(), decode_steps, gpu_ms_tok, gpu_tok_s, wall_ms_tok, wall_tok_s);
     std::printf(" First Top-1  : token_id=%u | logit=%.6f\n", gen_ids[0], gen_top1_logits[0]);
@@ -1860,11 +1922,32 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         std::printf("%s%.4f", (i == 0u) ? "" : ",", gen_top1_logits[i]);
     }
     std::printf("\n");
-    std::printf(" M1_E2E_METAL|provenance=CI_MEASURED_M1|kv_fmt=FP32|prompt_tokens=%zu|gen_tokens=%zu|decode_steps=%u|prefill_gpu_ms=%.2f|prefill_wall_ms=%.2f|decode_gpu_ms=%.2f|decode_wall_ms=%.2f|gpu_ms_tok=%.3f|wall_ms_tok=%.3f|gpu_tok_s=%.3f|wall_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
+    std::printf(" M1_E2E_METAL|provenance=CI_MEASURED_M1|kv_fmt=%s|kv_dtype=%s|split_kv=%s|split_kv_eff=%u|kv_bytes=%zu|no_cache=%u|load_ms=%.2f|peak_rss_bytes=%llu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=sequential_token_by_token|prompt_tokens=%zu|gen_tokens=%zu|decode_steps=%u|prefill_gpu_ms=%.2f|prefill_wall_ms=%.2f|prefill_gpu_tok_s=%.3f|prefill_wall_tok_s=%.3f|decode_gpu_ms=%.2f|decode_wall_ms=%.2f|gpu_ms_tok=%.3f|wall_ms_tok=%.3f|gpu_tok_s=%.3f|wall_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
+                e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt), split_kv_label.c_str(), eff_splits_end, total_kv_bytes,
+                load_opts.no_cache ? 1u : 0u, load_ms, static_cast<unsigned long long>(model.load_io_stats.peak_rss_bytes),
+                prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
                 prompt_ids.size(), gen_ids.size(), decode_steps,
-                prefill_gpu_ms, prefill_wall_ms, decode_gpu_ms, decode_wall_ms,
+                prefill_gpu_ms, prefill_wall_ms, prefill_gpu_tok_s, prefill_wall_tok_s,
+                decode_gpu_ms, decode_wall_ms,
                 gpu_ms_tok, wall_ms_tok, gpu_tok_s, wall_tok_s,
                 gen_ids[0], gen_top1_logits[0]);
+    if (emit_json) {
+        std::printf("{\"provenance\":\"CI_MEASURED_M1\",\"checkpoint\":\"%s\",\"model_type\":\"%s\",\"kv_dtype\":\"%s\",\"split_kv\":\"%s\",\"split_kv_eff\":%u,\"kv_bytes\":%zu,\"no_cache\":%s,\"no_cache_min_bytes\":%llu,\"load_ms\":%.3f,\"peak_rss_bytes\":%llu,\"cached_reads\":%llu,\"cached_bytes\":%llu,\"nocache_reads\":%llu,\"nocache_bytes\":%llu,\"prompt_len\":%zu,\"prompt_ids_hash\":\"%s\",\"prompt_source\":\"%s\",\"prefill_mode\":\"sequential_token_by_token\",\"prefill_tokens\":%zu,\"prefill_gpu_ms\":%.3f,\"prefill_wall_ms\":%.3f,\"prefill_gpu_tok_s\":%.3f,\"prefill_wall_tok_s\":%.3f,\"decode_tokens\":%zu,\"decode_steps\":%u,\"decode_gpu_ms\":%.3f,\"decode_wall_ms\":%.3f,\"decode_gpu_ms_tok\":%.3f,\"decode_wall_ms_tok\":%.3f,\"decode_gpu_tok_s\":%.3f,\"decode_wall_tok_s\":%.3f,\"first_tok\":%u,\"first_logit\":%.6f}\n",
+                    checkpoint_dir.c_str(), model.cfg.model_type.c_str(),
+                    e2e_kv_format_name(kv_fmt), split_kv_label.c_str(), eff_splits_end, total_kv_bytes,
+                    load_opts.no_cache ? "true" : "false",
+                    static_cast<unsigned long long>(load_opts.nocache_min_bytes),
+                    load_ms,
+                    static_cast<unsigned long long>(model.load_io_stats.peak_rss_bytes),
+                    static_cast<unsigned long long>(model.load_io_stats.cached_reads),
+                    static_cast<unsigned long long>(model.load_io_stats.cached_bytes),
+                    static_cast<unsigned long long>(model.load_io_stats.nocache_reads),
+                    static_cast<unsigned long long>(model.load_io_stats.nocache_bytes),
+                    prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                    prompt_ids.size(), prefill_gpu_ms, prefill_wall_ms, prefill_gpu_tok_s, prefill_wall_tok_s,
+                    gen_ids.size(), decode_steps, decode_gpu_ms, decode_wall_ms, gpu_ms_tok, wall_ms_tok, gpu_tok_s, wall_tok_s,
+                    gen_ids[0], gen_top1_logits[0]);
+    }
     return 0;
 }
 
@@ -1879,9 +1962,16 @@ int main(int argc, const char* argv[]) {
     std::string layer_prefix;
     std::string e2e_dir;
     std::string prompt_ids_csv;
+    std::string prompt_ids_file;
     std::string dump_logits_path;
     uint32_t max_new_tokens = 32u;
+    uint32_t prefill_len = 0u;
+    bool prefill_len_set = false;
     uint32_t warmup_runs = 0u;
+    std::string e2e_kv_dtype = "fp32";
+    int32_t split_kv_mode = 0;
+    std::string split_kv_label = "0";
+    SafetensorsLoadOptions load_opts = default_safetensors_load_options();
     std::string teacher_force_csv;
     std::string dump_step_logits_path;
     bool eos_stop = false;
@@ -1904,12 +1994,28 @@ int main(int argc, const char* argv[]) {
         else if (arg == "--layer-prefix" && i + 1 < argc)     layer_prefix = argv[++i];
         else if (arg == "--e2e-dir" && i + 1 < argc)          e2e_dir = argv[++i];
         else if (arg == "--prompt-ids" && i + 1 < argc)       prompt_ids_csv = argv[++i];
+        else if (arg == "--prompt-ids-file" && i + 1 < argc)  prompt_ids_file = argv[++i];
         else if (arg == "--max-new-tokens" && i + 1 < argc)   max_new_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--dump-logits" && i + 1 < argc)      dump_logits_path = argv[++i];
         else if (arg == "--warmup-runs" && i + 1 < argc)      warmup_runs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--eos-stop")                         eos_stop = true;
         else if (arg == "--teacher-force-ids" && i + 1 < argc) teacher_force_csv = argv[++i];
         else if (arg == "--dump-step-logits" && i + 1 < argc)  dump_step_logits_path = argv[++i];
+        else if (arg == "--kv-dtype" && i + 1 < argc)          e2e_kv_dtype = argv[++i];
+        else if (arg == "--prefill-len" && i + 1 < argc) {
+            prefill_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            prefill_len_set = true;
+        }
+        else if (arg == "--split-kv" && i + 1 < argc) {
+            split_kv_label = argv[++i];
+            if (!parse_split_kv_arg(split_kv_label, split_kv_mode)) {
+                std::fprintf(stderr, "ERROR: invalid --split-kv '%s' (expected 0|1|auto|2..%u)\n",
+                             split_kv_label.c_str(), static_cast<unsigned>(A7_ATTN_MAX_SPLITS));
+                return 1;
+            }
+        }
+        else if (arg == "--no-cache")                          load_opts.no_cache = true;
+        else if (arg == "--no-cache-min-bytes" && i + 1 < argc) load_opts.nocache_min_bytes = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
     }
     bl_cfg.json = emit_json;
 
@@ -1921,7 +2027,7 @@ int main(int argc, const char* argv[]) {
                 return 1;
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];
-            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, max_new_tokens, dump_logits_path, eos_stop, warmup_runs, teacher_force_csv, dump_step_logits_path);
+            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, prompt_ids_file, max_new_tokens, prefill_len, prefill_len_set, e2e_kv_dtype, split_kv_mode, split_kv_label, load_opts, emit_json, dump_logits_path, eos_stop, warmup_runs, teacher_force_csv, dump_step_logits_path);
         }
     }
 
@@ -2020,7 +2126,11 @@ int main(int argc, const char* argv[]) {
         id<MTLComputePipelineState> psoMoeReduce  = make_pipeline(device, opsLib,  "moe_weighted_reduce_f16");
         id<MTLComputePipelineState> psoRopeKv     = make_pipeline(device, opsLib,  "rope_kv_quant_append_q8");
         id<MTLComputePipelineState> psoAttnSplit  = make_pipeline(device, opsLib,  "decode_attn_q8_split");
-        id<MTLComputePipelineState> psoAttnReduce = make_pipeline(device, opsLib,     "decode_attn_reduce");
+        id<MTLComputePipelineState> psoAttnReduce    = make_pipeline(device, opsLib,  "decode_attn_reduce");
+        id<MTLComputePipelineState> psoRopeF16       = make_pipeline(device, opsLib,  "rope_kv_append_f16");
+        id<MTLComputePipelineState> psoAttnF16       = make_pipeline(device, opsLib,  "decode_attn_f16");
+        id<MTLComputePipelineState> psoAttnF32Split  = make_pipeline(device, opsLib,  "decode_attn_f32_split");
+        id<MTLComputePipelineState> psoAttnF16Split  = make_pipeline(device, opsLib,  "decode_attn_f16_split");
         id<MTLComputePipelineState> psoMlaAbsorb  = make_pipeline(device, mlaLib,     "mla_absorb_q_f16");
         id<MTLComputePipelineState> psoMlaSplit   = make_pipeline(device, mlaLib,     "mla_latent_attn_split_f16");
         id<MTLComputePipelineState> psoMlaReduce  = make_pipeline(device, mlaLib,     "mla_latent_attn_reduce_f16");
@@ -2396,6 +2506,150 @@ int main(int argc, const char* argv[]) {
             }
         }
 
+
+        // ---------------------------------------------------------------------
+        // 4b. Verify & Benchmark Plain FP16 KV & Split-KV (FP32 + FP16, L=4096)
+        // ---------------------------------------------------------------------
+        {
+            const uint32_t nh = 16, nkv = 8, hd = 128, seq = 4096, num_splits = 16;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+            const RopeKvParams rp{nh, nkv, hd, seq - 1u, seq, 1000000.0f, 1.0f, 0u};
+            const DecodeAttnParams ap{nh, nkv, hd, seq, seq, num_splits, scale, 0u};
+
+            auto q_in  = vec_f32_to_f16(rand_normal(rng, nh * hd, 0.4f));
+            auto k_in  = vec_f32_to_f16(rand_normal(rng, nkv * hd, 0.4f));
+            auto v_in  = vec_f32_to_f16(rand_normal(rng, nkv * hd, 0.4f));
+            auto k_f32 = rand_normal(rng, static_cast<size_t>(nkv) * seq * hd, 0.4f);
+            auto v_f32 = rand_normal(rng, static_cast<size_t>(nkv) * seq * hd, 0.4f);
+            auto k_f16 = vec_f32_to_f16(k_f32);
+            auto v_f16 = vec_f32_to_f16(v_f32);
+
+            id<MTLBuffer> bQin   = [device newBufferWithBytes:q_in.data()  length:q_in.size() * 2  options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bKin   = [device newBufferWithBytes:k_in.data()  length:k_in.size() * 2  options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bVin   = [device newBufferWithBytes:v_in.data()  length:v_in.size() * 2  options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bQrot  = [device newBufferWithLength:nh * hd * sizeof(float)             options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bKf32  = [device newBufferWithBytes:k_f32.data() length:k_f32.size() * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bVf32  = [device newBufferWithBytes:v_f32.data() length:v_f32.size() * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bKf16  = [device newBufferWithBytes:k_f16.data() length:k_f16.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bVf16  = [device newBufferWithBytes:v_f16.data() length:v_f16.size() * 2 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bPm    = [device newBufferWithLength:nh * num_splits * sizeof(float)      options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bPl    = [device newBufferWithLength:nh * num_splits * sizeof(float)      options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bPo    = [device newBufferWithLength:nh * num_splits * hd * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOut1  = [device newBufferWithLength:nh * hd * 2                          options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOut2  = [device newBufferWithLength:nh * hd * 2                          options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOut3  = [device newBufferWithLength:nh * hd * 2                          options:MTLResourceStorageModeShared];
+
+            // Run rope_kv_append_f16 + decode_attn_f16 (serial) + decode_attn_f16_split + decode_attn_f32_split
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            [enc setComputePipelineState:psoRopeF16];
+            [enc setBuffer:bQin  offset:0 atIndex:0];
+            [enc setBuffer:bKin  offset:0 atIndex:1];
+            [enc setBuffer:bVin  offset:0 atIndex:2];
+            [enc setBuffer:bQrot offset:0 atIndex:3];
+            [enc setBuffer:bKf16 offset:0 atIndex:4];
+            [enc setBuffer:bVf16 offset:0 atIndex:5];
+            [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(nh + nkv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:psoAttnF16];
+            [enc setBuffer:bQrot offset:0 atIndex:0];
+            [enc setBuffer:bKf16 offset:0 atIndex:1];
+            [enc setBuffer:bVf16 offset:0 atIndex:2];
+            [enc setBuffer:bOut1 offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+            [enc setComputePipelineState:psoAttnF16Split];
+            [enc setBuffer:bQrot offset:0 atIndex:0];
+            [enc setBuffer:bKf16 offset:0 atIndex:1];
+            [enc setBuffer:bVf16 offset:0 atIndex:2];
+            [enc setBuffer:bPm   offset:0 atIndex:3];
+            [enc setBuffer:bPl   offset:0 atIndex:4];
+            [enc setBuffer:bPo   offset:0 atIndex:5];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(nh, num_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:psoAttnReduce];
+            [enc setBuffer:bPm   offset:0 atIndex:0];
+            [enc setBuffer:bPl   offset:0 atIndex:1];
+            [enc setBuffer:bPo   offset:0 atIndex:2];
+            [enc setBuffer:bOut2 offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+
+            [enc setComputePipelineState:psoAttnF32Split];
+            [enc setBuffer:bQrot offset:0 atIndex:0];
+            [enc setBuffer:bKf32 offset:0 atIndex:1];
+            [enc setBuffer:bVf32 offset:0 atIndex:2];
+            [enc setBuffer:bPm   offset:0 atIndex:3];
+            [enc setBuffer:bPl   offset:0 atIndex:4];
+            [enc setBuffer:bPo   offset:0 atIndex:5];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(nh, num_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+            [enc setComputePipelineState:psoAttnReduce];
+            [enc setBuffer:bPm   offset:0 atIndex:0];
+            [enc setBuffer:bPl   offset:0 atIndex:1];
+            [enc setBuffer:bPo   offset:0 atIndex:2];
+            [enc setBuffer:bOut3 offset:0 atIndex:3];
+            [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+            [enc dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+
+            std::vector<float> q_rot_cpu(nh * hd);
+            auto k_f16_cpu = k_f16;
+            auto v_f16_cpu = v_f16;
+            sim_rope_kv_append_f16(q_in.data(), k_in.data(), v_in.data(), q_rot_cpu.data(), k_f16_cpu.data(), v_f16_cpu.data(), rp);
+
+            std::vector<uint16_t> ref_f16(nh * hd), ref_f32(nh * hd);
+            ref_decode_attn_f16_serial(q_rot_cpu.data(), k_f16_cpu.data(), v_f16_cpu.data(), ref_f16.data(), ap);
+            ref_decode_attn_f32_serial(q_rot_cpu.data(), k_f32.data(), v_f32.data(), ref_f32.data(), ap);
+
+            std::vector<uint16_t> gpu_f16_ser(nh * hd), gpu_f16_spl(nh * hd), gpu_f32_spl(nh * hd);
+            std::memcpy(gpu_f16_ser.data(), [bOut1 contents], nh * hd * 2);
+            std::memcpy(gpu_f16_spl.data(), [bOut2 contents], nh * hd * 2);
+            std::memcpy(gpu_f32_spl.data(), [bOut3 contents], nh * hd * 2);
+
+            auto e1 = compute_error(vec_f16_to_f32(gpu_f16_ser).data(), vec_f16_to_f32(ref_f16).data(), nh * hd);
+            auto e2 = compute_error(vec_f16_to_f32(gpu_f16_spl).data(), vec_f16_to_f32(ref_f16).data(), nh * hd);
+            auto e3 = compute_error(vec_f16_to_f32(gpu_f32_spl).data(), vec_f16_to_f32(ref_f32).data(), nh * hd);
+            bool ok1 = (e1.max_abs < 1e-3 && e1.rel_l2 < 1e-3);
+            bool ok2 = (e2.max_abs < 1e-3 && e2.rel_l2 < 1e-3);
+            bool ok3 = (e3.max_abs < 1e-3 && e3.rel_l2 < 1e-3);
+            all_ok &= (ok1 && ok2 && ok3);
+
+            double us_f16_spl = benchmark_dispatches(queue, 10, 50, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:psoAttnF16Split];
+                [e setBuffer:bQrot offset:0 atIndex:0];
+                [e setBuffer:bKf16 offset:0 atIndex:1];
+                [e setBuffer:bVf16 offset:0 atIndex:2];
+                [e setBuffer:bPm   offset:0 atIndex:3];
+                [e setBuffer:bPl   offset:0 atIndex:4];
+                [e setBuffer:bPo   offset:0 atIndex:5];
+                [e setBytes:&ap length:sizeof(ap) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(nh, num_splits, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e setComputePipelineState:psoAttnReduce];
+                [e setBuffer:bPm   offset:0 atIndex:0];
+                [e setBuffer:bPl   offset:0 atIndex:1];
+                [e setBuffer:bPo   offset:0 atIndex:2];
+                [e setBuffer:bOut2 offset:0 atIndex:3];
+                [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(hd, 1, 1)];
+            });
+            double kv_f16_bytes = 2.0 * static_cast<double>(k_f16.size() * sizeof(uint16_t));
+            std::printf("[%s] Serial FP16 KV Attn (%uh/%ukv, L=%u)         | max=%.2e relL2=%.2e\n",
+                        ok1 ? "PASS" : "FAIL", nh, nkv, seq, e1.max_abs, e1.rel_l2);
+            std::printf("[%s] Split-KV FP16 Attn (%uh/%ukv, L=%u, S=%u)   | max=%.2e relL2=%.2e | %.1f us/call | %.2f GB/s\n",
+                        ok2 ? "PASS" : "FAIL", nh, nkv, seq, num_splits, e2.max_abs, e2.rel_l2,
+                        us_f16_spl, (kv_f16_bytes / 1e9) / (us_f16_spl / 1e6));
+            std::printf("[%s] Split-KV FP32 Attn (%uh/%ukv, L=%u, S=%u)   | max=%.2e relL2=%.2e\n",
+                        ok3 ? "PASS" : "FAIL", nh, nkv, seq, num_splits, e3.max_abs, e3.rel_l2);
+        }
 
         // ---------------------------------------------------------------------
         // 5. Verify & Benchmark Absorbed Latent MLA (DeepSeek-V2-Lite 576-dim)

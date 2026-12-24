@@ -787,37 +787,39 @@ int run_load_safetensors_cpu(const std::string& path, const std::string& request
 
 int run_e2e_q4_cpu(const std::string& checkpoint_dir,
                    const std::string& prompt_ids_csv,
+                   const std::string& prompt_ids_file,
+                   uint32_t prefill_len,
+                   bool prefill_len_set,
                    uint32_t max_new_tokens,
                    const std::string& kv_fmt_str,
+                   int32_t split_kv_mode,
+                   const std::string& split_kv_label,
+                   const SafetensorsLoadOptions& load_opts,
                    const std::string& dump_logits_path,
                    bool eos_stop,
                    const std::string& teacher_force_csv,
                    const std::string& dump_step_logits_path) {
     std::vector<uint32_t> prompt_ids;
+    std::string prompt_source;
     {
-        std::stringstream ss(prompt_ids_csv);
-        std::string item;
-        while (std::getline(ss, item, ',')) {
-            if (item.empty()) continue;
-            char* endp = nullptr;
-            const unsigned long val = std::strtoul(item.c_str(), &endp, 10);
-            if (!endp || *endp != '\0') {
-                std::fprintf(stderr, "[ERROR] invalid prompt token id: '%s'\n", item.c_str());
-                return 1;
-            }
-            prompt_ids.push_back(static_cast<uint32_t>(val));
+        std::string perr;
+        if (!resolve_e2e_prompt_ids(prompt_ids_csv, prompt_ids_file, prefill_len_set, prefill_len,
+                                    prompt_ids, prompt_source, perr)) {
+            std::fprintf(stderr, "[ERROR] %s\n", perr.c_str());
+            return 1;
         }
     }
-    if (prompt_ids.empty()) {
-        std::fprintf(stderr, "[ERROR] --prompt-ids must contain at least one token id\n");
-        return 1;
-    }
+    const std::string prompt_ids_hash = fnv1a64_prompt_ids_hex(prompt_ids);
 
-    E2eKvFormat kv_fmt = E2eKvFormat::Q8_G32;
+    E2eKvFormat kv_fmt = E2eKvFormat::FP32;
     if (kv_fmt_str == "fp32" || kv_fmt_str == "FP32") {
         kv_fmt = E2eKvFormat::FP32;
-    } else if (kv_fmt_str != "q8" && kv_fmt_str != "Q8" && !kv_fmt_str.empty()) {
-        std::fprintf(stderr, "[ERROR] unknown --kv-fmt '%s' (expected q8 or fp32)\n", kv_fmt_str.c_str());
+    } else if (kv_fmt_str == "fp16" || kv_fmt_str == "FP16") {
+        kv_fmt = E2eKvFormat::FP16;
+    } else if (kv_fmt_str == "q8" || kv_fmt_str == "Q8" || kv_fmt_str == "q8_g32") {
+        kv_fmt = E2eKvFormat::Q8_G32;
+    } else {
+        std::fprintf(stderr, "[ERROR] --kv-dtype/--kv-fmt must be fp32, fp16, or q8 (got '%s')\n", kv_fmt_str.c_str());
         return 1;
     }
 
@@ -825,7 +827,7 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
     E2eQ4Model model;
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();
-    if (!model.load(checkpoint_dir, max_seq, kv_fmt, err)) {
+    if (!model.load(checkpoint_dir, max_seq, kv_fmt, err, load_opts, split_kv_mode)) {
         std::fprintf(stderr, "[ERROR] E2E model load failed: %s\n", err.c_str());
         return 1;
     }
@@ -840,11 +842,19 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
                 model.cfg.model_type.c_str(), model.cfg.num_hidden_layers, model.cfg.hidden_size,
                 model.cfg.intermediate_size, model.cfg.num_attention_heads, model.cfg.num_key_value_heads,
                 model.cfg.head_dim, model.cfg.vocab_size);
-    std::printf(" Quant & KV   : Q%u_G%u | packed_Q4=%.2f MiB | kv_fmt=%s | tied_lm_head=%s | load=%.1f ms\n",
+    std::printf(" Quant & KV   : Q%u_G%u | packed_Q4=%.2f MiB | kv_dtype=%s | split_kv=%s | kv_bytes=%zu | tied_lm_head=%s | load=%.1f ms\n",
                 model.cfg.quant_bits, model.cfg.quant_group_size,
                 static_cast<double>(model.total_packed_q4_bytes) / (1024.0 * 1024.0),
-                (kv_fmt == E2eKvFormat::Q8_G32) ? "Q8_G32" : "FP32",
+                e2e_kv_format_name(kv_fmt), split_kv_label.c_str(), model.kv_cache_bytes_total(),
                 model.tied_lm_head ? "true" : "false", load_ms);
+    std::printf(" Loader I/O   : no_cache=%s (min=%llu B) | cached=%llu (%llu B) | nocache=%llu (%llu B) | peak_rss=%.2f MiB\n",
+                load_opts.no_cache ? "true" : "false",
+                static_cast<unsigned long long>(load_opts.nocache_min_bytes),
+                static_cast<unsigned long long>(model.load_io_stats.cached_reads),
+                static_cast<unsigned long long>(model.load_io_stats.cached_bytes),
+                static_cast<unsigned long long>(model.load_io_stats.nocache_reads),
+                static_cast<unsigned long long>(model.load_io_stats.nocache_bytes),
+                static_cast<double>(model.load_io_stats.peak_rss_bytes) / (1024.0 * 1024.0));
 
     std::vector<float> logits;
     uint32_t pos = 0u;
@@ -903,7 +913,8 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
             }
         }
         if (tfofs.is_open()) tfofs.close();
-        std::printf(" TEACHER_FORCED: %zu steps (CPU_VERIFIED, kv_fmt=%s)\n", tf_ids.size(), kv_fmt_str.c_str());
+        std::printf(" TEACHER_FORCED: %zu steps (CPU_VERIFIED, kv_fmt=%s, prompt_len=%zu, prompt_ids_hash=%s, prompt_source=%s, prefill_mode=sequential_token_by_token)\n",
+                    tf_ids.size(), e2e_kv_format_name(kv_fmt), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str());
         std::printf(" TF_TOP1=");
         for (size_t i = 0; i < tf_top1.size(); ++i) std::printf("%s%u", (i == 0u) ? "" : ",", tf_top1[i]);
         std::printf("\n");
@@ -937,7 +948,9 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
     const uint32_t decode_steps = (gen_ids.size() > 1u) ? static_cast<uint32_t>(gen_ids.size() - 1u) : 0u;
     const double decode_tok_s = (decode_steps > 0u && decode_ms > 0.0) ? (static_cast<double>(decode_steps) * 1000.0 / decode_ms) : 0.0;
 
-    std::printf(" Prefill      : %zu prompt tokens in %.1f ms\n", prompt_ids.size(), prefill_ms);
+    std::printf(" Prefill      : %zu prompt tokens in %.1f ms (prefill_mode=sequential_token_by_token)\n", prompt_ids.size(), prefill_ms);
+    std::printf(" Prompt IDs   : prompt_len=%zu | prompt_ids_hash=%s | prompt_source=%s | kv_dtype=%s\n",
+                prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(), e2e_kv_format_name(kv_fmt));
     std::printf(" Decode       : %zu generated tokens (%u forward steps in %.1f ms, %.2f tok/s, CPU_VERIFIED)\n",
                 gen_ids.size(), decode_steps, decode_ms, decode_tok_s);
     std::printf(" First Top-1  : token_id=%u | logit=%.6f\n", gen_ids[0], gen_top1_logits[0]);
@@ -951,9 +964,10 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
         std::printf("%s%.4f", (i == 0u) ? "" : ",", gen_top1_logits[i]);
     }
     std::printf("\n");
-    std::printf(" M1_E2E|status=CPU_VERIFIED|kv_fmt=%s|prompt_tokens=%zu|gen_tokens=%zu|prefill_ms=%.2f|decode_ms=%.2f|decode_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
-                (kv_fmt == E2eKvFormat::Q8_G32) ? "Q8_G32" : "FP32",
-                prompt_ids.size(), gen_ids.size(), prefill_ms, decode_ms, decode_tok_s,
+    std::printf(" M1_E2E|status=CPU_VERIFIED|kv_fmt=%s|kv_dtype=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=sequential_token_by_token|gen_tokens=%zu|prefill_ms=%.2f|decode_ms=%.2f|decode_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
+                e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt),
+                prompt_ids.size(), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                gen_ids.size(), prefill_ms, decode_ms, decode_tok_s,
                 gen_ids[0], gen_top1_logits[0]);
     std::printf(" M1_TIMING=PENDING_M1\n");
     return 0;
@@ -966,7 +980,13 @@ int main(int argc, const char* argv[]) {
     std::string layer_prefix;
     std::string e2e_dir;
     std::string prompt_ids_csv;
+    std::string prompt_ids_file;
+    uint32_t prefill_len = 0u;
+    bool prefill_len_set = false;
     std::string kv_fmt_str = "q8";
+    int32_t split_kv_mode = 0;
+    std::string split_kv_label = "0";
+    SafetensorsLoadOptions load_opts = default_safetensors_load_options();
     std::string dump_logits_path;
     uint32_t max_new_tokens = 32u;
     bool eos_stop = false;
@@ -983,10 +1003,26 @@ int main(int argc, const char* argv[]) {
             e2e_dir = argv[++i];
         } else if (arg == "--prompt-ids" && i + 1 < argc) {
             prompt_ids_csv = argv[++i];
+        } else if (arg == "--prompt-ids-file" && i + 1 < argc) {
+            prompt_ids_file = argv[++i];
+        } else if (arg == "--prefill-len" && i + 1 < argc) {
+            prefill_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+            prefill_len_set = true;
         } else if (arg == "--max-new-tokens" && i + 1 < argc) {
             max_new_tokens = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-        } else if (arg == "--kv-fmt" && i + 1 < argc) {
+        } else if ((arg == "--kv-fmt" || arg == "--kv-dtype") && i + 1 < argc) {
             kv_fmt_str = argv[++i];
+        } else if (arg == "--split-kv" && i + 1 < argc) {
+            split_kv_label = argv[++i];
+            if (!parse_split_kv_arg(split_kv_label, split_kv_mode)) {
+                std::fprintf(stderr, "[ERROR] invalid --split-kv '%s' (expected 0|1|auto|2..%u)\n",
+                             split_kv_label.c_str(), static_cast<unsigned>(A7_ATTN_MAX_SPLITS));
+                return 1;
+            }
+        } else if (arg == "--no-cache") {
+            load_opts.no_cache = true;
+        } else if (arg == "--no-cache-min-bytes" && i + 1 < argc) {
+            load_opts.nocache_min_bytes = static_cast<uint64_t>(std::strtoull(argv[++i], nullptr, 10));
         } else if (arg == "--dump-logits" && i + 1 < argc) {
             dump_logits_path = argv[++i];
         } else if (arg == "--eos-stop") {
@@ -998,7 +1034,7 @@ int main(int argc, const char* argv[]) {
         }
     }
     if (!e2e_dir.empty()) {
-        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, max_new_tokens, kv_fmt_str, dump_logits_path, eos_stop, teacher_force_csv, dump_step_logits_path);
+        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, prompt_ids_file, prefill_len, prefill_len_set, max_new_tokens, kv_fmt_str, split_kv_mode, split_kv_label, load_opts, dump_logits_path, eos_stop, teacher_force_csv, dump_step_logits_path);
     }
     if (!safetensors_path.empty()) {
         return run_load_safetensors_cpu(safetensors_path, layer_prefix);

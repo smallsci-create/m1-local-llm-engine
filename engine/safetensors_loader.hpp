@@ -32,7 +32,11 @@
 #include <set>
 #include <sstream>
 #include <string>
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -608,15 +612,73 @@ inline bool load_model_config(const std::string& dir_or_file, ModelConfigInfo& o
 }
 
 // -----------------------------------------------------------------------------
+// No-Swap Loader Hygiene (Large-Read-Only F_NOCACHE) & I/O Telemetry
+// -----------------------------------------------------------------------------
+inline uint64_t get_peak_rss_bytes() {
+    struct rusage ru{};
+    if (getrusage(RUSAGE_SELF, &ru) != 0) {
+        return 0ull;
+    }
+#ifdef __APPLE__
+    // macOS getrusage ru_maxrss is reported in bytes
+    return static_cast<uint64_t>(ru.ru_maxrss);
+#else
+    // Linux getrusage ru_maxrss is reported in KiB
+    return static_cast<uint64_t>(ru.ru_maxrss) * 1024ull;
+#endif
+}
+
+struct SafetensorsLoadOptions {
+    bool     no_cache          = false;            // Enable F_NOCACHE (macOS) / pread path for large weight reads
+    uint64_t nocache_min_bytes = 1048576ull;       // 1 MiB threshold; tiny headers/norms/biases stay cached
+};
+
+struct SafetensorsIoStats {
+    uint64_t cached_reads   = 0ull;
+    uint64_t cached_bytes   = 0ull;
+    uint64_t nocache_reads  = 0ull;
+    uint64_t nocache_bytes  = 0ull;
+    double   load_wall_ms   = 0.0;
+    uint64_t peak_rss_bytes = 0ull;
+};
+
+inline SafetensorsLoadOptions default_safetensors_load_options() {
+    SafetensorsLoadOptions opts;
+    const char* env_nc = std::getenv("ENGINE_NO_CACHE");
+    if (env_nc && env_nc[0] != '\0' && std::strcmp(env_nc, "0") != 0) {
+        opts.no_cache = true;
+    }
+    return opts;
+}
+
+// -----------------------------------------------------------------------------
 // Safetensors Archive (single file or sharded index)
 // -----------------------------------------------------------------------------
 class SafetensorsArchive {
 public:
     static constexpr uint64_t kMaxHeaderBytes = 128ull * 1024ull * 1024ull;
 
+    SafetensorsArchive() : load_opts_(default_safetensors_load_options()) {}
+    explicit SafetensorsArchive(const SafetensorsLoadOptions& opts) : load_opts_(opts) {}
+    ~SafetensorsArchive() { close_uncached_fds(); }
+    SafetensorsArchive(const SafetensorsArchive&) = delete;
+    SafetensorsArchive& operator=(const SafetensorsArchive&) = delete;
+
+    void set_load_options(const SafetensorsLoadOptions& opts) {
+        if (!opts.no_cache) {
+            close_uncached_fds();
+        }
+        load_opts_ = opts;
+    }
+    const SafetensorsLoadOptions& load_options() const { return load_opts_; }
+    const SafetensorsIoStats& io_stats() const { return io_stats_; }
+    void reset_io_stats() { io_stats_ = SafetensorsIoStats{}; }
+
     bool open(const std::string& path_or_dir, std::string& err) {
+        close_uncached_fds();
         tensors_.clear();
         shard_files_.clear();
+        io_stats_ = SafetensorsIoStats{};
         source_path_ = path_or_dir;
 
         if (detail::path_is_dir(path_or_dir)) {
@@ -648,6 +710,8 @@ public:
     }
 
     // Read exact raw bytes of one tensor slice without loading the full file.
+    // Large weight reads (>= nocache_min_bytes) use pread + F_NOCACHE (macOS) when
+    // no_cache is enabled; tiny reads (headers, norms, biases) stay on cached FILE*.
     bool read_tensor_bytes(const std::string& name, std::vector<uint8_t>& out, std::string& err) const {
         const TensorInfo* ti = find(name);
         if (!ti) {
@@ -658,12 +722,42 @@ public:
         out.resize(static_cast<size_t>(nbytes));
         if (nbytes == 0u) return true;
 
+        const uint64_t abs_off = ti->data_base_offset + ti->data_begin;
+
+        if (load_opts_.no_cache && nbytes >= load_opts_.nocache_min_bytes) {
+            const int fd = get_or_open_uncached_fd(ti->shard_path, err);
+            if (fd < 0) {
+                return false;
+            }
+            uint64_t done = 0u;
+            while (done < nbytes) {
+                const ssize_t r = ::pread(
+                    fd,
+                    out.data() + done,
+                    static_cast<size_t>(nbytes - done),
+                    static_cast<off_t>(abs_off + done)
+                );
+                if (r < 0) {
+                    if (errno == EINTR) continue;
+                    err = "pread failed on shard: " + ti->shard_path;
+                    return false;
+                }
+                if (r == 0) {
+                    err = "short pread (EOF) on tensor '" + name + "'";
+                    return false;
+                }
+                done += static_cast<uint64_t>(r);
+            }
+            ++io_stats_.nocache_reads;
+            io_stats_.nocache_bytes += nbytes;
+            return true;
+        }
+
         std::FILE* fp = std::fopen(ti->shard_path.c_str(), "rb");
         if (!fp) {
             err = "failed to open shard for reading: " + ti->shard_path;
             return false;
         }
-        const uint64_t abs_off = ti->data_base_offset + ti->data_begin;
         if (std::fseek(fp, static_cast<long>(abs_off), SEEK_SET) != 0) {
             std::fclose(fp);
             err = "fseek failed on shard: " + ti->shard_path;
@@ -675,6 +769,8 @@ public:
             err = "short read on tensor '" + name + "'";
             return false;
         }
+        ++io_stats_.cached_reads;
+        io_stats_.cached_bytes += nbytes;
         return true;
     }
 
@@ -743,6 +839,37 @@ private:
     std::string source_path_;
     std::vector<std::string> shard_files_;
     std::map<std::string, TensorInfo> tensors_;
+    SafetensorsLoadOptions load_opts_;
+    mutable SafetensorsIoStats io_stats_;
+    mutable std::map<std::string, int> uncached_fds_;
+
+    void close_uncached_fds() const {
+        for (auto& kv : uncached_fds_) {
+            if (kv.second >= 0) {
+                ::close(kv.second);
+            }
+        }
+        uncached_fds_.clear();
+    }
+
+    int get_or_open_uncached_fd(const std::string& shard_path, std::string& err) const {
+        auto it = uncached_fds_.find(shard_path);
+        if (it != uncached_fds_.end()) {
+            return it->second;
+        }
+        const int fd = ::open(shard_path.c_str(), O_RDONLY);
+        if (fd < 0) {
+            err = "open(O_RDONLY) failed on shard: " + shard_path;
+            return -1;
+        }
+#ifdef __APPLE__
+        // macOS F_NOCACHE: bypass unified buffer cache for large weight reads to avoid swap cliffs.
+        // Ignored gracefully if the underlying filesystem does not support it.
+        (void)::fcntl(fd, F_NOCACHE, 1);
+#endif
+        uncached_fds_[shard_path] = fd;
+        return fd;
+    }
 
     bool open_sharded_index(const std::string& index_path, std::string& err) {
         std::string txt;

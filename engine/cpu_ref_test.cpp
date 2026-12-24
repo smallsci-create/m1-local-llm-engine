@@ -7,6 +7,7 @@
 
 #include "cpu_ref_ops.hpp"
 #include "safetensors_loader.hpp"
+#include "e2e_q4_model.hpp"
 #include <unistd.h>
 #include <sys/stat.h>
 
@@ -1492,6 +1493,216 @@ void test_json_schema_parser_roundtrip() {
            ok ? "parsed 12-field bench-layer JSON cleanly" : err);
 }
 
+
+// -----------------------------------------------------------------------------
+// Plain FP16 KV Baseline & 2-Stage Split-KV (FP32 + FP16) Unit Tests
+// -----------------------------------------------------------------------------
+static void test_fp16_kv_and_split_kv_matrix(std::mt19937& rng) {
+    struct Shape { const char* tag; uint32_t nh; uint32_t nkv; uint32_t hd; };
+    const Shape shapes[] = {
+        {"Qwen2.5-GQA(14h/2kv,hd=64)",  14u, 2u, 64u},
+        {"Qwen3-GQA(16h/8kv,hd=128)",   16u, 8u, 128u},
+    };
+    const uint32_t seq_lens[]   = {1u, 17u, 128u, 512u, 2048u, 4096u};
+    const uint32_t split_list[] = {1u, 2u, 4u, 8u, 16u, 32u};
+
+    double worst_fp16_vs_fp32_rel = 0.0, worst_fp16_vs_fp32_abs = 0.0;
+    double worst_f32_split_rel    = 0.0, worst_f32_split_abs    = 0.0;
+    double worst_f16_split_rel    = 0.0, worst_f16_split_abs    = 0.0;
+    int cases_checked = 0;
+
+    for (const auto& sh : shapes) {
+        const uint32_t max_seq = 4096u;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(sh.hd));
+        auto q_in  = vec_f32_to_f16(rand_normal(rng, sh.nh * sh.hd, 0.4f));
+        auto k_in  = vec_f32_to_f16(rand_normal(rng, sh.nkv * sh.hd, 0.4f));
+        auto v_in  = vec_f32_to_f16(rand_normal(rng, sh.nkv * sh.hd, 0.4f));
+        auto k_f32 = rand_normal(rng, static_cast<size_t>(sh.nkv) * max_seq * sh.hd, 0.4f);
+        auto v_f32 = rand_normal(rng, static_cast<size_t>(sh.nkv) * max_seq * sh.hd, 0.4f);
+        auto k_f16 = vec_f32_to_f16(k_f32);
+        auto v_f16 = vec_f32_to_f16(v_f32);
+
+        for (uint32_t seq : seq_lens) {
+            const RopeKvParams rp{sh.nh, sh.nkv, sh.hd, seq - 1u, max_seq, 1000000.0f, 1.0f, 0u};
+            std::vector<float> q_rot_f32(sh.nh * sh.hd), q_rot_f16(sh.nh * sh.hd);
+            sim_rope_kv_append_f32(q_in.data(), k_in.data(), v_in.data(), q_rot_f32.data(), k_f32.data(), v_f32.data(), rp);
+            sim_rope_kv_append_f16(q_in.data(), k_in.data(), v_in.data(), q_rot_f16.data(), k_f16.data(), v_f16.data(), rp);
+
+            const DecodeAttnParams ap_ser{sh.nh, sh.nkv, sh.hd, seq, max_seq, 1u, scale, 0u};
+            std::vector<uint16_t> out_f32_ser(sh.nh * sh.hd), out_f16_ser(sh.nh * sh.hd);
+            ref_decode_attn_f32_serial(q_rot_f32.data(), k_f32.data(), v_f32.data(), out_f32_ser.data(), ap_ser);
+            ref_decode_attn_f16_serial(q_rot_f16.data(), k_f16.data(), v_f16.data(), out_f16_ser.data(), ap_ser);
+
+            auto e_kv = compute_error(vec_f16_to_f32(out_f16_ser).data(), vec_f16_to_f32(out_f32_ser).data(), sh.nh * sh.hd);
+            worst_fp16_vs_fp32_rel = std::max(worst_fp16_vs_fp32_rel, e_kv.rel_l2);
+            worst_fp16_vs_fp32_abs = std::max(worst_fp16_vs_fp32_abs, e_kv.max_abs);
+
+            for (uint32_t ns : split_list) {
+                const DecodeAttnParams ap_sp{sh.nh, sh.nkv, sh.hd, seq, max_seq, ns, scale, 0u};
+                std::vector<uint16_t> out_f32_sp(sh.nh * sh.hd), out_f16_sp(sh.nh * sh.hd);
+                sim_decode_attn_f32_split_reduce(q_rot_f32.data(), k_f32.data(), v_f32.data(), out_f32_sp.data(), ap_sp);
+                sim_decode_attn_f16_split_reduce(q_rot_f16.data(), k_f16.data(), v_f16.data(), out_f16_sp.data(), ap_sp);
+
+                auto e32 = compute_error(vec_f16_to_f32(out_f32_sp).data(), vec_f16_to_f32(out_f32_ser).data(), sh.nh * sh.hd);
+                auto e16 = compute_error(vec_f16_to_f32(out_f16_sp).data(), vec_f16_to_f32(out_f16_ser).data(), sh.nh * sh.hd);
+                worst_f32_split_rel = std::max(worst_f32_split_rel, e32.rel_l2);
+                worst_f32_split_abs = std::max(worst_f32_split_abs, e32.max_abs);
+                worst_f16_split_rel = std::max(worst_f16_split_rel, e16.rel_l2);
+                worst_f16_split_abs = std::max(worst_f16_split_abs, e16.max_abs);
+                ++cases_checked;
+            }
+        }
+    }
+
+    // Also verify resolve_split_kv_count auto policy
+    const bool auto_ok =
+        (resolve_split_kv_count(0, 4096u) == 1u) &&
+        (resolve_split_kv_count(1, 4096u) == 1u) &&
+        (resolve_split_kv_count(-1, 64u) == 1u) &&
+        (resolve_split_kv_count(-1, 512u) == 4u) &&
+        (resolve_split_kv_count(-1, 2048u) == 16u) &&
+        (resolve_split_kv_count(-1, 4096u) == 32u) &&
+        (resolve_split_kv_count(8, 17u) == 8u);
+
+    const bool ok_fp16 = (worst_fp16_vs_fp32_rel < 2e-3 && worst_fp16_vs_fp32_abs < 2e-3);
+    const bool ok_sp32 = (worst_f32_split_rel < 1e-3 && worst_f32_split_abs < 1e-3);
+    const bool ok_sp16 = (worst_f16_split_rel < 1e-3 && worst_f16_split_abs < 1e-3);
+
+    char buf1[256], buf2[256], buf3[256];
+    std::snprintf(buf1, sizeof(buf1), "2 GQA shapes x 6 seq_lens (1..4096): worst relL2=%.2e max=%.2e",
+                  worst_fp16_vs_fp32_rel, worst_fp16_vs_fp32_abs);
+    std::snprintf(buf2, sizeof(buf2), "%d split cases (S=1..32, L=1..4096) + auto=%s: worst relL2=%.2e max=%.2e",
+                  cases_checked, auto_ok ? "ok" : "bad", worst_f32_split_rel, worst_f32_split_abs);
+    std::snprintf(buf3, sizeof(buf3), "%d split cases (S=1..32, L=1..4096): worst relL2=%.2e max=%.2e",
+                  cases_checked, worst_f16_split_rel, worst_f16_split_abs);
+
+    record("Plain FP16 KV vs FP32 KV serial (hd=64/128, L=1..4096)", ok_fp16, buf1);
+    record("Split-KV Stage1+2 vs serial FP32 KV (S=1..32, L=1..4096)", ok_sp32 && auto_ok, buf2);
+    record("Split-KV Stage1+2 vs serial FP16 KV (S=1..32, L=1..4096)", ok_sp16, buf3);
+}
+
+static void test_safetensors_nocache_threshold_routing(std::mt19937& rng) {
+    const std::string path = "/tmp/a7_test_nocache_routing.safetensors";
+    std::vector<uint8_t> tiny_norm(512u), tiny_bias(1024u), large_w1(32768u), large_w2(65536u);
+    std::uniform_int_distribution<int> dist(0, 255);
+    for (auto& b : tiny_norm) b = static_cast<uint8_t>(dist(rng));
+    for (auto& b : tiny_bias) b = static_cast<uint8_t>(dist(rng));
+    for (auto& b : large_w1)  b = static_cast<uint8_t>(dist(rng));
+    for (auto& b : large_w2)  b = static_cast<uint8_t>(dist(rng));
+
+    std::vector<SafetensorsWriteEntry> entries = {
+        {"model.norm.weight", SafetensorsDType::F16, {256u},   tiny_norm},
+        {"layer.0.bias",      SafetensorsDType::F32, {256u},   tiny_bias},
+        {"layer.0.q_proj.w",  SafetensorsDType::U8,  {32768u}, large_w1},
+        {"layer.0.k_proj.w",  SafetensorsDType::U8,  {65536u}, large_w2},
+    };
+    std::string err;
+    bool ok = write_safetensors_file(path, entries, err);
+
+    SafetensorsLoadOptions opt_cached{};
+    opt_cached.no_cache = false;
+    opt_cached.nocache_min_bytes = 16384u;
+
+    SafetensorsLoadOptions opt_nc{};
+    opt_nc.no_cache = true;
+    opt_nc.nocache_min_bytes = 16384u;
+
+    SafetensorsArchive ar_cached(opt_cached), ar_nc(opt_nc);
+    ok = ok && ar_cached.open(path, err) && ar_nc.open(path, err);
+
+    bool bit_exact = true;
+    const char* names[] = {"model.norm.weight", "layer.0.bias", "layer.0.q_proj.w", "layer.0.k_proj.w"};
+    for (const char* nm : names) {
+        std::vector<uint8_t> a, b;
+        ok = ok && ar_cached.read_tensor_bytes(nm, a, err) && ar_nc.read_tensor_bytes(nm, b, err);
+        if (a != b) bit_exact = false;
+    }
+
+    const auto& sc = ar_cached.io_stats();
+    const auto& sn = ar_nc.io_stats();
+    const bool cached_counts_ok = (sc.cached_reads == 4u && sc.nocache_reads == 0u &&
+                                   sc.cached_bytes == (512u + 1024u + 32768u + 65536u));
+    const bool nc_counts_ok     = (sn.cached_reads == 2u && sn.cached_bytes == (512u + 1024u) &&
+                                   sn.nocache_reads == 2u && sn.nocache_bytes == (32768u + 65536u));
+    std::remove(path.c_str());
+
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "bit_exact=%s | cached=(%llu,%lluB) | nocache=(%llu,%lluB) | rss=%lluB",
+                  bit_exact ? "yes" : "no",
+                  static_cast<unsigned long long>(sn.cached_reads),
+                  static_cast<unsigned long long>(sn.cached_bytes),
+                  static_cast<unsigned long long>(sn.nocache_reads),
+                  static_cast<unsigned long long>(sn.nocache_bytes),
+                  static_cast<unsigned long long>(get_peak_rss_bytes()));
+    record("Safetensors F_NOCACHE threshold routing & bit-exact parity",
+           ok && bit_exact && cached_counts_ok && nc_counts_ok, buf);
+}
+
+
+static void test_prompt_ids_hash_and_resolution() {
+    // Known vectors: FNV-1a 64 over little-endian uint32 token IDs.
+    const std::vector<uint32_t> empty_ids;
+    const std::vector<uint32_t> zero_id = {0u};
+    const std::vector<uint32_t> p1 = {785u, 6722u, 315u, 9625u, 374u};
+    const std::vector<uint32_t> p1_short = {785u, 6722u};
+
+    // Independent reference implementation (byte loop).
+    auto ref = [](const std::vector<uint32_t>& ids) -> std::string {
+        uint64_t h = 14695981039346656037ULL;
+        for (uint32_t id : ids) {
+            uint8_t bytes[4] = {
+                static_cast<uint8_t>(id & 0xFFu),
+                static_cast<uint8_t>((id >> 8) & 0xFFu),
+                static_cast<uint8_t>((id >> 16) & 0xFFu),
+                static_cast<uint8_t>((id >> 24) & 0xFFu)
+            };
+            for (int b = 0; b < 4; ++b) {
+                h ^= bytes[b];
+                h *= 1099511628211ULL;
+            }
+        }
+        char buf[17];
+        std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+        return std::string(buf);
+    };
+
+    const std::string h_empty = fnv1a64_prompt_ids_hex(empty_ids);
+    const std::string h_zero = fnv1a64_prompt_ids_hex(zero_id);
+    const std::string h_p1 = fnv1a64_prompt_ids_hex(p1);
+    const bool known_ok = (h_empty == "cbf29ce484222325") &&
+                          (h_zero == "4d25767f9dce13f5") &&
+                          (h_p1 == ref(p1)) &&
+                          (fnv1a64_prompt_ids_hex(p1_short) == ref(p1_short)) &&
+                          (h_p1.size() == 16u) &&
+                          (h_p1 != fnv1a64_prompt_ids_hex(p1_short));
+
+    // Resolution rules: explicit ids never tiled/truncated; mismatch errors; synthetic only when no explicit ids.
+    std::vector<uint32_t> out;
+    std::string src, err;
+    const bool mismatch_rejected = !resolve_e2e_prompt_ids("785,6722", "", true, 5u, out, src, err) &&
+                                   err.find("does not match") != std::string::npos;
+    err.clear();
+    const bool match_ok = resolve_e2e_prompt_ids("785, 6722\n315 9625,374", "", true, 5u, out, src, err) &&
+                          out == p1 && src == "prompt_ids";
+    err.clear();
+    const bool synth_ok = resolve_e2e_prompt_ids("", "", true, 3u, out, src, err) &&
+                          out.size() == 3u && out[0] == 100u && out[1] == 101u && out[2] == 102u &&
+                          src == "synthetic_prefill_len";
+    err.clear();
+    const bool both_rejected = !resolve_e2e_prompt_ids("1,2", "/nonexistent", false, 0u, out, src, err);
+    err.clear();
+    const bool bad_char_rejected = !parse_prompt_ids_text("12,ab", out, err);
+
+    char buf[320];
+    std::snprintf(buf, sizeof(buf),
+                  "empty=%s zero=%s p1=%s | mismatch_rej=%d match=%d synth=%d both_rej=%d badchar_rej=%d",
+                  h_empty.c_str(), h_zero.c_str(), h_p1.c_str(),
+                  mismatch_rejected ? 1 : 0, match_ok ? 1 : 0, synth_ok ? 1 : 0,
+                  both_rejected ? 1 : 0, bad_char_rejected ? 1 : 0);
+    record("Prompt IDs FNV-1a64 hash + no-mutation resolution rules",
+           known_ok && mismatch_rejected && match_ok && synth_ok && both_rejected && bad_char_rejected, buf);
+}
+
 int main() {
     std::mt19937 rng(20261223u);
 
@@ -1567,6 +1778,11 @@ int main() {
     test_safetensors_mlx_q4_g64_exact_gemv_parity(rng);
     test_safetensors_malformed_bounds_safety();
     test_json_schema_parser_roundtrip();
+
+    // Plain FP16 KV, 2-Stage Split-KV (FP32 + FP16), and F_NOCACHE loader routing
+    test_fp16_kv_and_split_kv_matrix(rng);
+    test_safetensors_nocache_threshold_routing(rng);
+    test_prompt_ids_hash_and_resolution();
 
     // Summary table
     std::printf("\n==========================================================================================\n");

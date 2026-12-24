@@ -74,6 +74,10 @@ on:
         description: "Run 1/2/3-token verify timing harness (verify_k123_bench, 3 repeats, Qwen2.5-0.5B + Qwen3-0.6B) [CI_MEASURED_M1]"
         type: boolean
         default: false
+      run_ctx_h2h_mlx:
+        description: "Priority #1 FP16 KV + Split-KV self-tests/ablation + F_NOCACHE, and Priority #2 512/2K/4K head-to-head vs mlx-lm (Qwen2.5-0.5B + Qwen3-0.6B) [CI_MEASURED_M1]"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -775,4 +779,96 @@ jobs:
         with:
           name: CI_MEASURED_M1-verify-k123-${{ github.run_id }}
           path: ci_logs_vk123/
+          if-no-files-found: warn
+
+  ctx-h2h-mlx:
+    name: "Priority #1 FP16 KV/Split-KV + Priority #2 ctx 512/2K/4K head-to-head vs mlx-lm"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_ctx_h2h_mlx }}
+    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download Qwen2.5-0.5B-Instruct-4bit and Qwen3-0.6B-4bit
+        timeout-minutes: 15
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qwen25_05b_4bit /tmp/qwen3_06b_4bit ci_logs_h2h
+          dl_model() {
+            local repo="$1" dst="$2"
+            local base="https://huggingface.co/$repo/resolve/main"
+            for f in config.json tokenizer.json tokenizer_config.json vocab.json merges.txt special_tokens_map.json added_tokens.json model.safetensors.index.json model.safetensors; do
+              if [ ! -f "$dst/$f" ]; then
+                curl -fL --retry 3 -sS "$base/$f" -o "$dst/$f.tmp" && mv "$dst/$f.tmp" "$dst/$f" || rm -f "$dst/$f.tmp"
+              fi
+            done
+            ls -lh "$dst"
+          }
+          dl_model "mlx-community/Qwen2.5-0.5B-Instruct-4bit" /tmp/qwen25_05b_4bit
+          dl_model "mlx-community/Qwen3-0.6B-4bit"            /tmp/qwen3_06b_4bit
+
+      - name: Build engine (make metallib && make m1) and run default self-tests [CI_MEASURED_M1]
+        run: |
+          set -eo pipefail
+          cd engine
+          make metallib 2>&1 | tee ../ci_logs_h2h/h2h_01_make_metallib.txt
+          make m1 2>&1 | tee ../ci_logs_h2h/h2h_02_make_m1.txt
+          ./engine_host 2>&1 | tee ../ci_logs_h2h/h2h_03_engine_host_selftest.txt
+          rc=${PIPESTATUS[0]}
+          echo "engine_host_selftest_rc=$rc" | tee -a ../ci_logs_h2h/h2h_03_engine_host_selftest.txt
+          grep -n -E "FP16 KV Attn|Split-KV FP16|Split-KV FP32|Result|PASS|FAIL" ../ci_logs_h2h/h2h_03_engine_host_selftest.txt | tail -n 80 || true
+          exit $rc
+
+      - name: Runner provenance (after self-test so the Metal device name is captured)
+        if: always()
+        run: |
+          set -uo pipefail
+          {
+            echo "commit=${GITHUB_SHA:-unknown}"
+            echo "run_id=${GITHUB_RUN_ID:-unknown}"
+            echo "runner_label=${{ inputs.runner_label || 'macos-15' }}"
+            echo "chip_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+            echo "hw_model=$(sysctl -n hw.model 2>/dev/null || echo unknown)"
+            echo "mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+            echo "ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+            echo "metal_device=$(grep -m1 'GPU Device' ci_logs_h2h/h2h_03_engine_host_selftest.txt | sed 's/.*: //' || echo unknown)"
+            echo "provenance=CI_MEASURED_M1 (virtualized GitHub-hosted runner; NOT bare-metal MEASURED_M1)"
+            sw_vers || true
+            xcodebuild -version || true
+          } | tee ci_logs_h2h/h2h_00_runner_provenance.txt
+
+      - name: Install mlx-lm
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/venv_mlx
+          /tmp/venv_mlx/bin/pip install --quiet --upgrade pip
+          /tmp/venv_mlx/bin/pip install --quiet mlx-lm
+          /tmp/venv_mlx/bin/pip show mlx mlx-lm | grep -E '^(Name|Version)' | tee ci_logs_h2h/h2h_04_mlx_versions.txt
+
+      - name: Priority #1 ablation + F_NOCACHE + Priority #2 512/2K/4K head-to-head vs mlx-lm [CI_MEASURED_M1]
+        run: |
+          set -uo pipefail
+          /tmp/venv_mlx/bin/python3 tools/bench_ctx_h2h_mlx.py \
+            --repo-root "$PWD" \
+            --engine-dir "$PWD/engine" \
+            --host-bin "$PWD/engine/engine_host" \
+            --out-dir "$PWD/ci_logs_h2h" \
+            --qwen25-dir /tmp/qwen25_05b_4bit \
+            --qwen3-dir /tmp/qwen3_06b_4bit \
+            --budget-min 44 --pairs 4 --gen-tokens 50 2>&1 | tee ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
+          rc=${PIPESTATUS[0]}
+          echo "bench_rc=$rc" | tee -a ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
+          grep -h -E '^(P1_|P2_|F_NOCACHE|PROMPT|VERSIONS|BUDGET|MLX_)' ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt > ci_logs_h2h/h2h_06_summary_lines.txt || true
+          exit $rc
+
+      - name: Upload ctx head-to-head logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CI_MEASURED_M1-ctx-h2h-${{ github.run_id }}
+          path: ci_logs_h2h/
           if-no-files-found: warn

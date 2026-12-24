@@ -12,6 +12,8 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+#include <string>
+#include <cstdlib>
 
 namespace a7 {
 
@@ -564,6 +566,380 @@ inline void sim_decode_attn_q8_split_reduce(
             }
             const float val = (l_global > 0.0f) ? (acc / l_global) : 0.0f;
             out_f16[static_cast<size_t>(h) * p.head_dim + d] = f32_to_f16(val);
+        }
+    }
+}
+
+
+// -----------------------------------------------------------------------------
+// Split-KV Partition Resolver & FP32 / Plain-FP16 KV Decode Attention
+// -----------------------------------------------------------------------------
+// split_kv_cfg:
+//   0 or 1  -> serial (1 split, no Stage 2 reduce)
+//   -1      -> auto: seq_len < 256 ? 1 : clamp(ceil(seq_len / 128), 2, A7_ATTN_MAX_SPLITS)
+//   > 1     -> explicit N splits, clamped to A7_ATTN_MAX_SPLITS
+inline uint32_t resolve_split_kv_count(int32_t split_kv_cfg, uint32_t seq_len) {
+    if (split_kv_cfg == 0 || split_kv_cfg == 1) {
+        return 1u;
+    }
+    if (split_kv_cfg < 0) {
+        if (seq_len < 256u) {
+            return 1u;
+        }
+        const uint32_t s = (seq_len + 127u) / 128u;
+        return std::max(2u, std::min(s, static_cast<uint32_t>(A7_ATTN_MAX_SPLITS)));
+    }
+    return std::max(1u, std::min(static_cast<uint32_t>(split_kv_cfg), static_cast<uint32_t>(A7_ATTN_MAX_SPLITS)));
+}
+
+inline bool parse_split_kv_arg(const std::string& s, int32_t& out) {
+    if (s == "auto") {
+        out = -1;
+        return true;
+    }
+    char* endp = nullptr;
+    const long v = std::strtol(s.c_str(), &endp, 10);
+    if (!endp || *endp != '\0' || v < 0 || v > static_cast<long>(A7_ATTN_MAX_SPLITS)) {
+        return false;
+    }
+    out = static_cast<int32_t>(v);
+    return true;
+}
+
+inline void sim_rope_kv_append_f32(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    float* q_rot_f32, float* k_cache_f32, float* v_cache_f32,
+    const RopeKvParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t half_d = hd >> 1u;
+    std::vector<float> cos_t(half_d), sin_t(half_d);
+    for (uint32_t i = 0; i < half_d; ++i) {
+        const float freq = 1.0f / std::pow(p.rope_theta, static_cast<float>(2u * i) / static_cast<float>(hd));
+        const float ang = static_cast<float>(p.pos) * p.rope_scale * freq;
+        cos_t[i] = std::cos(ang);
+        sin_t[i] = std::sin(ang);
+    }
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const uint16_t* qh = q_in + static_cast<size_t>(h) * hd;
+        float* qo = q_rot_f32 + static_cast<size_t>(h) * hd;
+        for (uint32_t i = 0; i < half_d; ++i) {
+            const float x0 = f16_to_f32(qh[i]);
+            const float x1 = f16_to_f32(qh[i + half_d]);
+            qo[i]          = std::fma(x0, cos_t[i], -x1 * sin_t[i]);
+            qo[i + half_d] = std::fma(x0, sin_t[i],  x1 * cos_t[i]);
+        }
+    }
+    for (uint32_t kh = 0; kh < p.n_kv_heads; ++kh) {
+        const uint16_t* kh_in = k_in + static_cast<size_t>(kh) * hd;
+        const uint16_t* vh_in = v_in + static_cast<size_t>(kh) * hd;
+        const size_t base = (static_cast<size_t>(kh) * p.max_seq_len + p.pos) * hd;
+        for (uint32_t i = 0; i < half_d; ++i) {
+            const float x0 = f16_to_f32(kh_in[i]);
+            const float x1 = f16_to_f32(kh_in[i + half_d]);
+            k_cache_f32[base + i]          = std::fma(x0, cos_t[i], -x1 * sin_t[i]);
+            k_cache_f32[base + i + half_d] = std::fma(x0, sin_t[i],  x1 * cos_t[i]);
+        }
+        for (uint32_t i = 0; i < hd; ++i) {
+            v_cache_f32[base + i] = f16_to_f32(vh_in[i]);
+        }
+    }
+}
+
+inline void sim_rope_kv_append_f16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    float* q_rot_f32, uint16_t* k_cache_f16, uint16_t* v_cache_f16,
+    const RopeKvParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t half_d = hd >> 1u;
+    std::vector<float> cos_t(half_d), sin_t(half_d);
+    for (uint32_t i = 0; i < half_d; ++i) {
+        const float freq = 1.0f / std::pow(p.rope_theta, static_cast<float>(2u * i) / static_cast<float>(hd));
+        const float ang = static_cast<float>(p.pos) * p.rope_scale * freq;
+        cos_t[i] = std::cos(ang);
+        sin_t[i] = std::sin(ang);
+    }
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const uint16_t* qh = q_in + static_cast<size_t>(h) * hd;
+        float* qo = q_rot_f32 + static_cast<size_t>(h) * hd;
+        for (uint32_t i = 0; i < half_d; ++i) {
+            const float x0 = f16_to_f32(qh[i]);
+            const float x1 = f16_to_f32(qh[i + half_d]);
+            qo[i]          = std::fma(x0, cos_t[i], -x1 * sin_t[i]);
+            qo[i + half_d] = std::fma(x0, sin_t[i],  x1 * cos_t[i]);
+        }
+    }
+    for (uint32_t kh = 0; kh < p.n_kv_heads; ++kh) {
+        const uint16_t* kh_in = k_in + static_cast<size_t>(kh) * hd;
+        const uint16_t* vh_in = v_in + static_cast<size_t>(kh) * hd;
+        const size_t base = (static_cast<size_t>(kh) * p.max_seq_len + p.pos) * hd;
+        for (uint32_t i = 0; i < half_d; ++i) {
+            const float x0 = f16_to_f32(kh_in[i]);
+            const float x1 = f16_to_f32(kh_in[i + half_d]);
+            k_cache_f16[base + i]          = f32_to_f16(std::fma(x0, cos_t[i], -x1 * sin_t[i]));
+            k_cache_f16[base + i + half_d] = f32_to_f16(std::fma(x0, sin_t[i],  x1 * cos_t[i]));
+        }
+        for (uint32_t i = 0; i < hd; ++i) {
+            v_cache_f16[base + i] = vh_in[i];
+        }
+    }
+}
+
+inline void ref_decode_attn_f32_serial(
+    const float* q_rot_f32, const float* k_cache_f32, const float* v_cache_f32,
+    uint16_t* out_f16, const DecodeAttnParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    std::vector<float> acc(hd, 0.0f);
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const uint32_t kv_h = h / gqa_ratio;
+        const float* qh = q_rot_f32 + static_cast<size_t>(h) * hd;
+        const size_t kv_head_base = static_cast<size_t>(kv_h) * p.max_seq_len * hd;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        float m = -std::numeric_limits<float>::infinity();
+        float l_sum = 0.0f;
+        for (uint32_t t = 0; t < p.seq_len; ++t) {
+            const float* kt = k_cache_f32 + kv_head_base + static_cast<size_t>(t) * hd;
+            const float* vt = v_cache_f32 + kv_head_base + static_cast<size_t>(t) * hd;
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < hd; ++d) dot = std::fma(qh[d], kt[d], dot);
+            const float score = dot * p.scale;
+            const float m_new = std::max(m, score);
+            const float alpha = std::isinf(m) ? 0.0f : std::exp(m - m_new);
+            const float pr = std::exp(score - m_new);
+            l_sum = l_sum * alpha + pr;
+            for (uint32_t d = 0; d < hd; ++d) acc[d] = std::fma(pr, vt[d], acc[d] * alpha);
+            m = m_new;
+        }
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        uint16_t* out_h = out_f16 + static_cast<size_t>(h) * hd;
+        for (uint32_t d = 0; d < hd; ++d) out_h[d] = f32_to_f16(acc[d] * inv_l);
+    }
+}
+
+inline void ref_decode_attn_f16_serial(
+    const float* q_rot_f32, const uint16_t* k_cache_f16, const uint16_t* v_cache_f16,
+    uint16_t* out_f16, const DecodeAttnParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    std::vector<float> acc(hd, 0.0f);
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const uint32_t kv_h = h / gqa_ratio;
+        const float* qh = q_rot_f32 + static_cast<size_t>(h) * hd;
+        const size_t kv_head_base = static_cast<size_t>(kv_h) * p.max_seq_len * hd;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        float m = -std::numeric_limits<float>::infinity();
+        float l_sum = 0.0f;
+        for (uint32_t t = 0; t < p.seq_len; ++t) {
+            const uint16_t* kt = k_cache_f16 + kv_head_base + static_cast<size_t>(t) * hd;
+            const uint16_t* vt = v_cache_f16 + kv_head_base + static_cast<size_t>(t) * hd;
+            float dot = 0.0f;
+            for (uint32_t d = 0; d < hd; ++d) dot = std::fma(qh[d], f16_to_f32(kt[d]), dot);
+            const float score = dot * p.scale;
+            const float m_new = std::max(m, score);
+            const float alpha = std::isinf(m) ? 0.0f : std::exp(m - m_new);
+            const float pr = std::exp(score - m_new);
+            l_sum = l_sum * alpha + pr;
+            for (uint32_t d = 0; d < hd; ++d) acc[d] = std::fma(pr, f16_to_f32(vt[d]), acc[d] * alpha);
+            m = m_new;
+        }
+        const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        uint16_t* out_h = out_f16 + static_cast<size_t>(h) * hd;
+        for (uint32_t d = 0; d < hd; ++d) out_h[d] = f32_to_f16(acc[d] * inv_l);
+    }
+}
+
+// Kernel-faithful 2-stage Flash-Decoding Split-KV over FP32 KV
+// (matches decode_attn_f32_split + decode_attn_reduce)
+inline void sim_decode_attn_f32_split_reduce(
+    const float* q_rot_f32, const float* k_cache_f32, const float* v_cache_f32,
+    uint16_t* out_f16, const DecodeAttnParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    const uint32_t num_splits = std::max(1u, p.num_splits);
+    const uint32_t chunk = (p.seq_len + num_splits - 1u) / num_splits;
+
+    const size_t total_slots = static_cast<size_t>(p.n_heads) * num_splits;
+    std::vector<float> partial_m(total_slots, -std::numeric_limits<float>::infinity());
+    std::vector<float> partial_l(total_slots, 0.0f);
+    std::vector<float> partial_out(total_slots * hd, 0.0f);
+
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const uint32_t kv_h = h / gqa_ratio;
+        const size_t kv_head_base = static_cast<size_t>(kv_h) * p.max_seq_len * hd;
+        std::vector<float> q_scaled(hd);
+        for (uint32_t d = 0; d < hd; ++d) {
+            q_scaled[d] = q_rot_f32[static_cast<size_t>(h) * hd + d] * p.scale;
+        }
+        for (uint32_t split = 0; split < num_splits; ++split) {
+            const uint32_t pos_start = split * chunk;
+            const uint32_t pos_end = std::min(pos_start + chunk, p.seq_len);
+            const size_t slot = static_cast<size_t>(h) * num_splits + split;
+            if (pos_start >= pos_end) continue;
+
+            float sg_m[4] = {
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity()
+            };
+            float sg_l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::vector<float> sg_acc(4 * hd, 0.0f);
+
+            for (uint32_t sg = 0; sg < 4u; ++sg) {
+                for (uint32_t pos = pos_start + sg; pos < pos_end; pos += 4u) {
+                    const float* kt = k_cache_f32 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    const float* vt = v_cache_f32 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dot = std::fma(q_scaled[d], kt[d], dot);
+                    const float new_m = std::max(sg_m[sg], dot);
+                    const float alpha = std::isinf(sg_m[sg]) ? 0.0f : std::exp(sg_m[sg] - new_m);
+                    const float pr = std::exp(dot - new_m);
+                    sg_l[sg] = std::fma(sg_l[sg], alpha, pr);
+                    sg_m[sg] = new_m;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        float& a = sg_acc[sg * hd + d];
+                        a = std::fma(pr, vt[d], a * alpha);
+                    }
+                }
+            }
+
+            float m_split = -std::numeric_limits<float>::infinity();
+            for (uint32_t s = 0; s < 4u; ++s) m_split = std::max(m_split, sg_m[s]);
+            float w_s[4], l_split = 0.0f;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                w_s[s] = (sg_l[s] > 0.0f) ? std::exp(sg_m[s] - m_split) : 0.0f;
+                l_split += sg_l[s] * w_s[s];
+            }
+            partial_m[slot] = m_split;
+            partial_l[slot] = l_split;
+            float* p_out = partial_out.data() + slot * hd;
+            for (uint32_t d = 0; d < hd; ++d) {
+                float merged = 0.0f;
+                for (uint32_t s = 0; s < 4u; ++s) merged = std::fma(w_s[s], sg_acc[s * hd + d], merged);
+                p_out[d] = merged;
+            }
+        }
+    }
+
+    // Stage 2: decode_attn_reduce
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const size_t base = static_cast<size_t>(h) * num_splits;
+        float m_global = -std::numeric_limits<float>::infinity();
+        for (uint32_t s = 0; s < num_splits; ++s) m_global = std::max(m_global, partial_m[base + s]);
+        for (uint32_t d = 0; d < hd; ++d) {
+            float l_global = 0.0f;
+            float acc = 0.0f;
+            for (uint32_t s = 0; s < num_splits; ++s) {
+                const float l_s = partial_l[base + s];
+                if (l_s > 0.0f) {
+                    const float w = std::exp(partial_m[base + s] - m_global);
+                    l_global = std::fma(l_s, w, l_global);
+                    acc = std::fma(w, partial_out[(base + s) * hd + d], acc);
+                }
+            }
+            const float val = (l_global > 0.0f) ? (acc / l_global) : 0.0f;
+            out_f16[static_cast<size_t>(h) * hd + d] = f32_to_f16(val);
+        }
+    }
+}
+
+// Kernel-faithful 2-stage Flash-Decoding Split-KV over plain FP16 KV
+// (matches decode_attn_f16_split + decode_attn_reduce)
+inline void sim_decode_attn_f16_split_reduce(
+    const float* q_rot_f32, const uint16_t* k_cache_f16, const uint16_t* v_cache_f16,
+    uint16_t* out_f16, const DecodeAttnParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    const uint32_t num_splits = std::max(1u, p.num_splits);
+    const uint32_t chunk = (p.seq_len + num_splits - 1u) / num_splits;
+
+    const size_t total_slots = static_cast<size_t>(p.n_heads) * num_splits;
+    std::vector<float> partial_m(total_slots, -std::numeric_limits<float>::infinity());
+    std::vector<float> partial_l(total_slots, 0.0f);
+    std::vector<float> partial_out(total_slots * hd, 0.0f);
+
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const uint32_t kv_h = h / gqa_ratio;
+        const size_t kv_head_base = static_cast<size_t>(kv_h) * p.max_seq_len * hd;
+        std::vector<float> q_scaled(hd);
+        for (uint32_t d = 0; d < hd; ++d) {
+            q_scaled[d] = q_rot_f32[static_cast<size_t>(h) * hd + d] * p.scale;
+        }
+        for (uint32_t split = 0; split < num_splits; ++split) {
+            const uint32_t pos_start = split * chunk;
+            const uint32_t pos_end = std::min(pos_start + chunk, p.seq_len);
+            const size_t slot = static_cast<size_t>(h) * num_splits + split;
+            if (pos_start >= pos_end) continue;
+
+            float sg_m[4] = {
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity()
+            };
+            float sg_l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::vector<float> sg_acc(4 * hd, 0.0f);
+
+            for (uint32_t sg = 0; sg < 4u; ++sg) {
+                for (uint32_t pos = pos_start + sg; pos < pos_end; pos += 4u) {
+                    const uint16_t* kt = k_cache_f16 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    const uint16_t* vt = v_cache_f16 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dot = std::fma(q_scaled[d], f16_to_f32(kt[d]), dot);
+                    const float new_m = std::max(sg_m[sg], dot);
+                    const float alpha = std::isinf(sg_m[sg]) ? 0.0f : std::exp(sg_m[sg] - new_m);
+                    const float pr = std::exp(dot - new_m);
+                    sg_l[sg] = std::fma(sg_l[sg], alpha, pr);
+                    sg_m[sg] = new_m;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        float& a = sg_acc[sg * hd + d];
+                        a = std::fma(pr, f16_to_f32(vt[d]), a * alpha);
+                    }
+                }
+            }
+
+            float m_split = -std::numeric_limits<float>::infinity();
+            for (uint32_t s = 0; s < 4u; ++s) m_split = std::max(m_split, sg_m[s]);
+            float w_s[4], l_split = 0.0f;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                w_s[s] = (sg_l[s] > 0.0f) ? std::exp(sg_m[s] - m_split) : 0.0f;
+                l_split += sg_l[s] * w_s[s];
+            }
+            partial_m[slot] = m_split;
+            partial_l[slot] = l_split;
+            float* p_out = partial_out.data() + slot * hd;
+            for (uint32_t d = 0; d < hd; ++d) {
+                float merged = 0.0f;
+                for (uint32_t s = 0; s < 4u; ++s) merged = std::fma(w_s[s], sg_acc[s * hd + d], merged);
+                p_out[d] = merged;
+            }
+        }
+    }
+
+    // Stage 2: decode_attn_reduce
+    for (uint32_t h = 0; h < p.n_heads; ++h) {
+        const size_t base = static_cast<size_t>(h) * num_splits;
+        float m_global = -std::numeric_limits<float>::infinity();
+        for (uint32_t s = 0; s < num_splits; ++s) m_global = std::max(m_global, partial_m[base + s]);
+        for (uint32_t d = 0; d < hd; ++d) {
+            float l_global = 0.0f;
+            float acc = 0.0f;
+            for (uint32_t s = 0; s < num_splits; ++s) {
+                const float l_s = partial_l[base + s];
+                if (l_s > 0.0f) {
+                    const float w = std::exp(partial_m[base + s] - m_global);
+                    l_global = std::fma(l_s, w, l_global);
+                    acc = std::fma(w, partial_out[(base + s) * hd + d], acc);
+                }
+            }
+            const float val = (l_global > 0.0f) ? (acc / l_global) : 0.0f;
+            out_f16[static_cast<size_t>(h) * hd + d] = f32_to_f16(val);
         }
     }
 }

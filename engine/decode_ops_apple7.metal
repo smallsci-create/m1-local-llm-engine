@@ -581,3 +581,362 @@ kernel void qk_rmsnorm_f16(
         x[base + idx] = half(v[j] * inv_rms * float(weight[idx]));
     }
 }
+
+// -----------------------------------------------------------------------------
+// Kernel 11: rope_kv_append_f16
+//   Plain IEEE-754 FP16 KV cache baseline (2x bandwidth savings vs FP32 KV,
+//   zero quantization). Applies NeoX split-half RoPE in FP32 to Q -> q_rot_f32
+//   and K -> k_cache_f16[n_kv_heads, max_seq_len, head_dim], and appends V into
+//   v_cache_f16[n_kv_heads, max_seq_len, head_dim] at position params.pos.
+//   Grid: threadgroups = (n_heads + n_kv_heads, 1, 1), threads_per_tg = (128, 1, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void rope_kv_append_f16(
+    device const half*         q_in        [[buffer(0)]],
+    device const half*         k_in        [[buffer(1)]],
+    device const half*         v_in        [[buffer(2)]],
+    device       float*        q_rot_f32   [[buffer(3)]],
+    device       half*         k_cache_f16 [[buffer(4)]],
+    device       half*         v_cache_f16 [[buffer(5)]],
+    constant     RopeKvParams& params      [[buffer(6)]],
+    uint3 tg_id                            [[threadgroup_position_in_grid]],
+    uint  tid                              [[thread_index_in_threadgroup]]
+) {
+    const uint head_dim = params.head_dim;
+    const uint half_d = head_dim >> 1u;
+    if (tid >= half_d) {
+        return;
+    }
+
+    const float freq = 1.0f / pow(params.rope_theta, float(2u * tid) / float(head_dim));
+    const float ang  = float(params.pos) * params.rope_scale * freq;
+    const float c    = cos(ang);
+    const float s    = sin(ang);
+
+    if (tg_id.x < params.n_heads) {
+        const ulong base = (ulong)tg_id.x * (ulong)head_dim;
+        const float x0 = float(q_in[base + tid]);
+        const float x1 = float(q_in[base + tid + half_d]);
+        q_rot_f32[base + tid]          = fma(x0, c, -x1 * s);
+        q_rot_f32[base + tid + half_d] = fma(x0, s,  x1 * c);
+    } else {
+        const uint kv_h = tg_id.x - params.n_heads;
+        if (kv_h >= params.n_kv_heads) {
+            return;
+        }
+        const ulong in_base = (ulong)kv_h * (ulong)head_dim;
+        const ulong cache_base = ((ulong)kv_h * (ulong)params.max_seq_len + (ulong)params.pos) * (ulong)head_dim;
+
+        const float k0 = float(k_in[in_base + tid]);
+        const float k1 = float(k_in[in_base + tid + half_d]);
+        k_cache_f16[cache_base + tid]          = half(fma(k0, c, -k1 * s));
+        k_cache_f16[cache_base + tid + half_d] = half(fma(k0, s,  k1 * c));
+
+        v_cache_f16[cache_base + tid]          = v_in[in_base + tid];
+        v_cache_f16[cache_base + tid + half_d] = v_in[in_base + tid + half_d];
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 12: decode_attn_f16
+//   Serial FP32 online-softmax GQA decode attention over plain FP16 KV cache.
+//   1 simdgroup (32 lanes) per Q head; supports head_dim multiple of 32 <= 256.
+//   Grid: threadgroups = (n_heads, 1, 1), threads_per_tg = (32, 1, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void decode_attn_f16(
+    device const float*            q_rot_f32   [[buffer(0)]],
+    device const half*             k_cache_f16 [[buffer(1)]],
+    device const half*             v_cache_f16 [[buffer(2)]],
+    device       half*             out_f16     [[buffer(3)]],
+    constant     DecodeAttnParams& params      [[buffer(4)]],
+    uint3 tg_id                                [[threadgroup_position_in_grid]],
+    uint  lane                                 [[thread_index_in_simdgroup]]
+) {
+    const uint h = tg_id.x;
+    if (h >= params.n_heads) {
+        return;
+    }
+    const uint head_dim = params.head_dim;
+    const uint chunks = head_dim / A7_SIMD_WIDTH;
+    const uint gqa_ratio = params.n_heads / params.n_kv_heads;
+    const uint kv_h = h / gqa_ratio;
+
+    float q_reg[8];
+    float acc_reg[8];
+    for (uint j = 0; j < chunks; ++j) {
+        q_reg[j] = q_rot_f32[(ulong)h * (ulong)head_dim + j * A7_SIMD_WIDTH + lane];
+        acc_reg[j] = 0.0f;
+    }
+
+    const ulong kv_head_base = (ulong)kv_h * (ulong)params.max_seq_len * (ulong)head_dim;
+    float m = -3.402823466e+38f;
+    float l_sum = 0.0f;
+
+    for (uint t = 0; t < params.seq_len; ++t) {
+        const ulong tok_base = kv_head_base + (ulong)t * (ulong)head_dim;
+        float dot = 0.0f;
+        for (uint j = 0; j < chunks; ++j) {
+            dot = fma(q_reg[j], float(k_cache_f16[tok_base + j * A7_SIMD_WIDTH + lane]), dot);
+        }
+        const float score = simd_sum(dot) * params.scale;
+        const float m_new = max(m, score);
+        const float alpha = exp(m - m_new);
+        const float p = exp(score - m_new);
+        l_sum = l_sum * alpha + p;
+        for (uint j = 0; j < chunks; ++j) {
+            acc_reg[j] = fma(p, float(v_cache_f16[tok_base + j * A7_SIMD_WIDTH + lane]), acc_reg[j] * alpha);
+        }
+        m = m_new;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint j = 0; j < chunks; ++j) {
+        out_f16[(ulong)h * (ulong)head_dim + j * A7_SIMD_WIDTH + lane] = half(acc_reg[j] * inv_l);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 13: decode_attn_f32_split (Stage 1 of 2-stage Flash-Decoding Split-KV)
+//   Saturates all 8 Apple7 M1 GPU cores at 2K/4K context over FP32 KV cache.
+//   Feeds directly into decode_attn_reduce (Stage 2).
+//   Grid: threadgroups = (n_heads, num_splits, 1)
+//   Threads per TG: (128, 1, 1) = 4 simdgroups of 32
+//   TG memory: 5152 bytes (q_tg[256] + sg_m[4] + sg_l[4] + sg_acc[4*256]) <= 16 KB
+// -----------------------------------------------------------------------------
+kernel void decode_attn_f32_split(
+    device const float*            q_rot_f32   [[buffer(0)]],
+    device const float*            k_cache_f32 [[buffer(1)]],
+    device const float*            v_cache_f32 [[buffer(2)]],
+    device       float*            partial_m   [[buffer(3)]],
+    device       float*            partial_l   [[buffer(4)]],
+    device       float*            partial_out [[buffer(5)]],
+    constant     DecodeAttnParams& params      [[buffer(6)]],
+    uint3 tg_id                                [[threadgroup_position_in_grid]],
+    uint  tid                                  [[thread_index_in_threadgroup]],
+    uint  sg_id                                [[simdgroup_index_in_threadgroup]],
+    uint  lane                                 [[thread_index_in_simdgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint split = tg_id.y;
+    if (head >= params.n_heads || split >= params.num_splits) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint chunks = head_dim / A7_SIMD_WIDTH;
+    const uint kv_head = head / (params.n_heads / params.n_kv_heads);
+
+    const uint chunk = (params.seq_len + params.num_splits - 1u) / params.num_splits;
+    const uint pos_start = split * chunk;
+    const uint pos_end = min(pos_start + chunk, params.seq_len);
+
+    const ulong partial_slot = (ulong)head * (ulong)params.num_splits + (ulong)split;
+    device float* p_out = partial_out + partial_slot * (ulong)head_dim;
+
+    if (pos_start >= pos_end) {
+        if (tid == 0u) {
+            partial_m[partial_slot] = -INFINITY;
+            partial_l[partial_slot] = 0.0f;
+        }
+        for (uint d = tid; d < head_dim; d += 128u) {
+            p_out[d] = 0.0f;
+        }
+        return;
+    }
+
+    // TG memory: 1024 + 16 + 16 + 4096 = 5152 bytes (all array declarations, no scalar TG)
+    threadgroup float q_tg[A7_MAX_HEAD_DIM];
+    threadgroup float sg_m[4];
+    threadgroup float sg_l[4];
+    threadgroup float sg_acc[4 * A7_MAX_HEAD_DIM];
+
+    device const float* q_h = q_rot_f32 + (ulong)head * (ulong)head_dim;
+    for (uint d = tid; d < head_dim; d += 128u) {
+        q_tg[d] = q_h[d] * params.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_reg[8];
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint j = 0; j < chunks; ++j) {
+        q_reg[j] = q_tg[j * A7_SIMD_WIDTH + lane];
+    }
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+    const ulong kv_head_base = (ulong)kv_head * (ulong)params.max_seq_len * (ulong)head_dim;
+
+    for (uint pos = pos_start + sg_id; pos < pos_end; pos += 4u) {
+        const ulong tok_base = kv_head_base + (ulong)pos * (ulong)head_dim;
+        float dot = 0.0f;
+        for (uint j = 0; j < chunks; ++j) {
+            dot = fma(q_reg[j], k_cache_f32[tok_base + j * A7_SIMD_WIDTH + lane], dot);
+        }
+        const float score = simd_sum(dot);
+        const float new_m = max(m_sg, score);
+        const float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - new_m);
+        const float p = exp(score - new_m);
+        l_sg = fma(l_sg, alpha, p);
+        m_sg = new_m;
+
+        for (uint j = 0; j < chunks; ++j) {
+            acc[j] = fma(p, v_cache_f32[tok_base + j * A7_SIMD_WIDTH + lane], acc[j] * alpha);
+        }
+    }
+
+    if (lane == 0u) {
+        sg_m[sg_id] = m_sg;
+        sg_l[sg_id] = l_sg;
+    }
+    for (uint j = 0; j < chunks; ++j) {
+        sg_acc[sg_id * A7_MAX_HEAD_DIM + j * A7_SIMD_WIDTH + lane] = acc[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_split = -INFINITY;
+    for (uint s = 0; s < 4u; ++s) {
+        m_split = max(m_split, sg_m[s]);
+    }
+    float w_s[4];
+    float l_split = 0.0f;
+    for (uint s = 0; s < 4u; ++s) {
+        w_s[s] = (sg_l[s] > 0.0f) ? exp(sg_m[s] - m_split) : 0.0f;
+        l_split += sg_l[s] * w_s[s];
+    }
+
+    if (tid == 0u) {
+        partial_m[partial_slot] = m_split;
+        partial_l[partial_slot] = l_split;
+    }
+    for (uint d = tid; d < head_dim; d += 128u) {
+        float merged = 0.0f;
+        for (uint s = 0; s < 4u; ++s) {
+            merged = fma(w_s[s], sg_acc[s * A7_MAX_HEAD_DIM + d], merged);
+        }
+        p_out[d] = merged;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 14: decode_attn_f16_split (Stage 1 of 2-stage Flash-Decoding Split-KV)
+//   Saturates all 8 Apple7 M1 GPU cores at 2K/4K context over plain FP16 KV cache
+//   (2x KV bandwidth savings vs FP32 KV, FP32 online-softmax & accumulation).
+//   Feeds directly into decode_attn_reduce (Stage 2).
+//   Grid: threadgroups = (n_heads, num_splits, 1)
+//   Threads per TG: (128, 1, 1) = 4 simdgroups of 32
+//   TG memory: 5152 bytes (q_tg[256] + sg_m[4] + sg_l[4] + sg_acc[4*256]) <= 16 KB
+// -----------------------------------------------------------------------------
+kernel void decode_attn_f16_split(
+    device const float*            q_rot_f32   [[buffer(0)]],
+    device const half*             k_cache_f16 [[buffer(1)]],
+    device const half*             v_cache_f16 [[buffer(2)]],
+    device       float*            partial_m   [[buffer(3)]],
+    device       float*            partial_l   [[buffer(4)]],
+    device       float*            partial_out [[buffer(5)]],
+    constant     DecodeAttnParams& params      [[buffer(6)]],
+    uint3 tg_id                                [[threadgroup_position_in_grid]],
+    uint  tid                                  [[thread_index_in_threadgroup]],
+    uint  sg_id                                [[simdgroup_index_in_threadgroup]],
+    uint  lane                                 [[thread_index_in_simdgroup]]
+) {
+    const uint head = tg_id.x;
+    const uint split = tg_id.y;
+    if (head >= params.n_heads || split >= params.num_splits) {
+        return;
+    }
+
+    const uint head_dim = params.head_dim;
+    const uint chunks = head_dim / A7_SIMD_WIDTH;
+    const uint kv_head = head / (params.n_heads / params.n_kv_heads);
+
+    const uint chunk = (params.seq_len + params.num_splits - 1u) / params.num_splits;
+    const uint pos_start = split * chunk;
+    const uint pos_end = min(pos_start + chunk, params.seq_len);
+
+    const ulong partial_slot = (ulong)head * (ulong)params.num_splits + (ulong)split;
+    device float* p_out = partial_out + partial_slot * (ulong)head_dim;
+
+    if (pos_start >= pos_end) {
+        if (tid == 0u) {
+            partial_m[partial_slot] = -INFINITY;
+            partial_l[partial_slot] = 0.0f;
+        }
+        for (uint d = tid; d < head_dim; d += 128u) {
+            p_out[d] = 0.0f;
+        }
+        return;
+    }
+
+    // TG memory: 1024 + 16 + 16 + 4096 = 5152 bytes (all array declarations, no scalar TG)
+    threadgroup float q_tg[A7_MAX_HEAD_DIM];
+    threadgroup float sg_m[4];
+    threadgroup float sg_l[4];
+    threadgroup float sg_acc[4 * A7_MAX_HEAD_DIM];
+
+    device const float* q_h = q_rot_f32 + (ulong)head * (ulong)head_dim;
+    for (uint d = tid; d < head_dim; d += 128u) {
+        q_tg[d] = q_h[d] * params.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float q_reg[8];
+    float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint j = 0; j < chunks; ++j) {
+        q_reg[j] = q_tg[j * A7_SIMD_WIDTH + lane];
+    }
+
+    float m_sg = -INFINITY;
+    float l_sg = 0.0f;
+    const ulong kv_head_base = (ulong)kv_head * (ulong)params.max_seq_len * (ulong)head_dim;
+
+    for (uint pos = pos_start + sg_id; pos < pos_end; pos += 4u) {
+        const ulong tok_base = kv_head_base + (ulong)pos * (ulong)head_dim;
+        float dot = 0.0f;
+        for (uint j = 0; j < chunks; ++j) {
+            dot = fma(q_reg[j], float(k_cache_f16[tok_base + j * A7_SIMD_WIDTH + lane]), dot);
+        }
+        const float score = simd_sum(dot);
+        const float new_m = max(m_sg, score);
+        const float alpha = (m_sg == -INFINITY) ? 0.0f : exp(m_sg - new_m);
+        const float p = exp(score - new_m);
+        l_sg = fma(l_sg, alpha, p);
+        m_sg = new_m;
+
+        for (uint j = 0; j < chunks; ++j) {
+            acc[j] = fma(p, float(v_cache_f16[tok_base + j * A7_SIMD_WIDTH + lane]), acc[j] * alpha);
+        }
+    }
+
+    if (lane == 0u) {
+        sg_m[sg_id] = m_sg;
+        sg_l[sg_id] = l_sg;
+    }
+    for (uint j = 0; j < chunks; ++j) {
+        sg_acc[sg_id * A7_MAX_HEAD_DIM + j * A7_SIMD_WIDTH + lane] = acc[j];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float m_split = -INFINITY;
+    for (uint s = 0; s < 4u; ++s) {
+        m_split = max(m_split, sg_m[s]);
+    }
+    float w_s[4];
+    float l_split = 0.0f;
+    for (uint s = 0; s < 4u; ++s) {
+        w_s[s] = (sg_l[s] > 0.0f) ? exp(sg_m[s] - m_split) : 0.0f;
+        l_split += sg_l[s] * w_s[s];
+    }
+
+    if (tid == 0u) {
+        partial_m[partial_slot] = m_split;
+        partial_l[partial_slot] = l_split;
+    }
+    for (uint d = tid; d < head_dim; d += 128u) {
+        float merged = 0.0f;
+        for (uint s = 0; s < 4u; ++s) {
+            merged = fma(w_s[s], sg_acc[s * A7_MAX_HEAD_DIM + d], merged);
+        }
+        p_out[d] = merged;
+    }
+}

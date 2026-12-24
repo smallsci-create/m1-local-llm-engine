@@ -29,7 +29,7 @@ using namespace metal;
 #define A7_Q4_GROUP_SIZE       64u
 #define A7_Q8_GROUP_SIZE       32u
 #define A7_TERNARY_GROUP_SIZE  160u
-#define A7_ATTN_MAX_SPLITS     16u
+#define A7_ATTN_MAX_SPLITS     32u
 #define A7_MAX_HEAD_DIM        256u
 #define A7_MLA_MAX_DC          512u
 #define A7_MLA_MAX_DR          64u

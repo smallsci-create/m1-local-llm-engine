@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <string>
 #include <vector>
@@ -30,8 +31,139 @@ namespace a7 {
 
 enum class E2eKvFormat {
     Q8_G32,
-    FP32
+    FP32,
+    FP16
 };
+
+inline const char* e2e_kv_format_name(E2eKvFormat f) {
+    switch (f) {
+        case E2eKvFormat::Q8_G32: return "Q8_G32";
+        case E2eKvFormat::FP32:   return "FP32";
+        case E2eKvFormat::FP16:   return "FP16";
+    }
+    return "UNKNOWN";
+}
+
+
+// -----------------------------------------------------------------------------
+// Prompt token-ID helpers (shared by engine_host.mm and model_runner.cpp)
+// -----------------------------------------------------------------------------
+// 64-bit FNV-1a over the exact uint32_t token IDs, each serialized as 4
+// little-endian bytes. offset = 0xcbf29ce484222325, prime = 0x100000001b3.
+inline uint64_t fnv1a64_prompt_ids(const std::vector<uint32_t>& ids) {
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (uint32_t id : ids) {
+        for (uint32_t b = 0; b < 4u; ++b) {
+            h ^= static_cast<uint64_t>((id >> (8u * b)) & 0xFFu);
+            h *= 0x100000001b3ULL;
+        }
+    }
+    return h;
+}
+
+inline std::string fnv1a64_prompt_ids_hex(const std::vector<uint32_t>& ids) {
+    char buf[17];
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(fnv1a64_prompt_ids(ids)));
+    return std::string(buf);
+}
+
+// Parse comma- and/or whitespace-separated unsigned integer token IDs.
+inline bool parse_prompt_ids_text(const std::string& text, std::vector<uint32_t>& out, std::string& err) {
+    size_t i = 0;
+    const size_t n = text.size();
+    while (i < n) {
+        const char c = text[i];
+        if (c == ',' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+            ++i;
+            continue;
+        }
+        if (c < '0' || c > '9') {
+            err = std::string("invalid character '") + c + "' in prompt token ids";
+            return false;
+        }
+        uint64_t v = 0u;
+        while (i < n && text[i] >= '0' && text[i] <= '9') {
+            v = v * 10u + static_cast<uint64_t>(text[i] - '0');
+            if (v > 0xFFFFFFFFULL) {
+                err = "prompt token id exceeds uint32 range";
+                return false;
+            }
+            ++i;
+        }
+        if (i < n) {
+            const char d = text[i];
+            if (!(d == ',' || d == ' ' || d == '\t' || d == '\n' || d == '\r' || d == '\f' || d == '\v')) {
+                err = std::string("invalid character '") + d + "' after prompt token id";
+                return false;
+            }
+        }
+        out.push_back(static_cast<uint32_t>(v));
+    }
+    return true;
+}
+
+inline bool read_prompt_ids_file(const std::string& path, std::vector<uint32_t>& out, std::string& err) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        err = "failed to open --prompt-ids-file: " + path;
+        return false;
+    }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return parse_prompt_ids_text(text, out, err);
+}
+
+// Resolve the E2E prompt from --prompt-ids / --prompt-ids-file / --prefill-len.
+//   - --prompt-ids and --prompt-ids-file are mutually exclusive.
+//   - Explicit prompt ids are NEVER tiled or truncated: if --prefill-len is also
+//     given, it must equal the explicit prompt length, else an error is returned.
+//   - If ONLY --prefill-len N is given, a deterministic synthetic prompt of N
+//     tokens is generated: ids[i] = 100 + (i % 997) (prompt_source="synthetic_prefill_len").
+inline bool resolve_e2e_prompt_ids(const std::string& prompt_ids_csv,
+                                   const std::string& prompt_ids_file,
+                                   bool prefill_len_set,
+                                   uint32_t prefill_len,
+                                   std::vector<uint32_t>& out,
+                                   std::string& prompt_source,
+                                   std::string& err) {
+    out.clear();
+    const bool have_csv = !prompt_ids_csv.empty();
+    const bool have_file = !prompt_ids_file.empty();
+    if (have_csv && have_file) {
+        err = "--prompt-ids and --prompt-ids-file are mutually exclusive";
+        return false;
+    }
+    if (have_csv) {
+        if (!parse_prompt_ids_text(prompt_ids_csv, out, err)) return false;
+        prompt_source = "prompt_ids";
+    } else if (have_file) {
+        if (!read_prompt_ids_file(prompt_ids_file, out, err)) return false;
+        prompt_source = "prompt_ids_file";
+    }
+    if (have_csv || have_file) {
+        if (out.empty()) {
+            err = "explicit prompt token ids are empty";
+            return false;
+        }
+        if (prefill_len_set && static_cast<size_t>(prefill_len) != out.size()) {
+            err = "--prefill-len " + std::to_string(prefill_len) + " does not match explicit prompt length " +
+                  std::to_string(out.size()) + " (explicit prompt ids are never tiled or truncated)";
+            return false;
+        }
+        return true;
+    }
+    if (prefill_len_set) {
+        if (prefill_len == 0u) {
+            err = "--prefill-len must be >= 1";
+            return false;
+        }
+        out.resize(prefill_len);
+        for (uint32_t i = 0; i < prefill_len; ++i) out[i] = 100u + (i % 997u);
+        prompt_source = "synthetic_prefill_len";
+        return true;
+    }
+    err = "--prompt-ids, --prompt-ids-file, or --prefill-len must specify at least one token";
+    return false;
+}
 
 struct E2eLayerWeights {
     std::vector<uint16_t> input_ln;
@@ -63,6 +195,9 @@ struct E2eKvLayerCache {
     // FP32 reference KV cache: [n_kv_heads, max_seq_len, head_dim]
     std::vector<float> k_f32;
     std::vector<float> v_f32;
+    // Plain IEEE-754 FP16 KV cache: [n_kv_heads, max_seq_len, head_dim]
+    std::vector<uint16_t> k_f16;
+    std::vector<uint16_t> v_f16;
 };
 
 // Kernel-faithful factored Q4_G64 GEMV matching sim_q4_g64_gemv_f16 lane-by-lane
@@ -148,7 +283,9 @@ class E2eQ4Model {
 public:
     ModelConfigInfo cfg{};
     E2eKvFormat kv_fmt = E2eKvFormat::Q8_G32;
+    int32_t split_kv_mode = 0; // 0/1 = serial, -1 = auto, >1 = explicit N splits
     uint32_t max_seq_len = 512u;
+    SafetensorsIoStats load_io_stats;
     uint64_t total_packed_q4_bytes = 0u;
 
     // Embeddings & LM head (Q4_G64 or unquantized F16 fallback)
@@ -168,7 +305,12 @@ public:
     bool load(const std::string& checkpoint_dir,
               uint32_t max_seq,
               E2eKvFormat fmt,
-              std::string& err) {
+              std::string& err,
+              const SafetensorsLoadOptions& load_opts = default_safetensors_load_options(),
+              int32_t split_kv_cfg = 0) {
+        const auto t0 = std::chrono::steady_clock::now();
+        split_kv_mode = split_kv_cfg;
+        load_io_stats = SafetensorsIoStats{};
         kv_fmt = fmt;
         max_seq_len = max_seq;
         total_packed_q4_bytes = 0u;
@@ -185,7 +327,7 @@ public:
             return false;
         }
 
-        SafetensorsArchive archive;
+        SafetensorsArchive archive(load_opts);
         if (!archive.open(checkpoint_dir, err)) return false;
 
         // Load embed_tokens
@@ -258,8 +400,27 @@ public:
             }
         }
 
+        const auto t1 = std::chrono::steady_clock::now();
+        load_io_stats = archive.io_stats();
+        load_io_stats.load_wall_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        load_io_stats.peak_rss_bytes = get_peak_rss_bytes();
+
         reset_cache();
         return true;
+    }
+
+    size_t kv_cache_bytes_total() const {
+        const size_t elems_per_layer = static_cast<size_t>(cfg.num_key_value_heads) * max_seq_len * cfg.head_dim;
+        size_t bytes_per_layer_kv = 0u;
+        if (kv_fmt == E2eKvFormat::Q8_G32) {
+            const size_t n_blk = static_cast<size_t>(cfg.num_key_value_heads) * max_seq_len * (cfg.head_dim / A7_Q8_GROUP_SIZE);
+            bytes_per_layer_kv = 2u * n_blk * sizeof(Q8G32Block);
+        } else if (kv_fmt == E2eKvFormat::FP16) {
+            bytes_per_layer_kv = 2u * elems_per_layer * sizeof(uint16_t);
+        } else {
+            bytes_per_layer_kv = 2u * elems_per_layer * sizeof(float);
+        }
+        return static_cast<size_t>(cfg.num_hidden_layers) * bytes_per_layer_kv;
     }
 
     void reset_cache() {
@@ -271,6 +432,10 @@ public:
                 const size_t n_blk = static_cast<size_t>(cfg.num_key_value_heads) * max_seq_len * blocks_per_head;
                 kv_caches[l].k_q8.assign(n_blk, Q8G32Block{});
                 kv_caches[l].v_q8.assign(n_blk, Q8G32Block{});
+            } else if (kv_fmt == E2eKvFormat::FP16) {
+                const size_t n_el = static_cast<size_t>(cfg.num_key_value_heads) * max_seq_len * cfg.head_dim;
+                kv_caches[l].k_f16.assign(n_el, static_cast<uint16_t>(0u));
+                kv_caches[l].v_f16.assign(n_el, static_cast<uint16_t>(0u));
             } else {
                 const size_t n_el = static_cast<size_t>(cfg.num_key_value_heads) * max_seq_len * cfg.head_dim;
                 kv_caches[l].k_f32.assign(n_el, 0.0f);
@@ -349,76 +514,36 @@ public:
             const uint32_t seq_len = pos + 1u;
             const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
 
+            const RopeKvParams rp{n_h, n_kv, hd, pos, max_seq_len, theta, 1.0f, 0u};
+            const uint32_t eff_splits = resolve_split_kv_count(split_kv_mode, seq_len);
+            const DecodeAttnParams ap{n_h, n_kv, hd, seq_len, max_seq_len, eff_splits, attn_scale, 0u};
+
             if (kv_fmt == E2eKvFormat::Q8_G32) {
-                const RopeKvParams rp{n_h, n_kv, hd, pos, max_seq_len, theta, 1.0f, 0u};
                 sim_rope_kv_quant_append_q8(q.data(), k.data(), v.data(),
                                             kv.k_q8.data(), kv.v_q8.data(), rp);
-
-                const DecodeAttnParams ap{n_h, n_kv, hd, seq_len, max_seq_len, 1u, attn_scale, 0u};
                 sim_decode_attn_q8_split_reduce(q.data(), kv.k_q8.data(), kv.v_q8.data(),
                                                 attn_ctx.data(), ap);
-            } else {
-                // Exact FP32 RoPE + FP32 KV cache path
-                const uint32_t half_d = hd / 2u;
-                std::vector<float> cos_t(half_d), sin_t(half_d);
-                for (uint32_t i = 0; i < half_d; ++i) {
-                    const float freq = 1.0f / std::pow(theta, static_cast<float>(2u * i) / static_cast<float>(hd));
-                    const float ang  = static_cast<float>(pos) * freq;
-                    cos_t[i] = std::cos(ang);
-                    sin_t[i] = std::sin(ang);
-                }
+            } else if (kv_fmt == E2eKvFormat::FP16) {
                 std::vector<float> q_rot(q_dim);
-                for (uint32_t hh = 0; hh < n_h; ++hh) {
-                    const uint16_t* qh = q.data() + static_cast<size_t>(hh) * hd;
-                    float* qout = q_rot.data() + static_cast<size_t>(hh) * hd;
-                    for (uint32_t i = 0; i < half_d; ++i) {
-                        const float x0 = f16_to_f32(qh[i]);
-                        const float x1 = f16_to_f32(qh[i + half_d]);
-                        qout[i]          = x0 * cos_t[i] - x1 * sin_t[i];
-                        qout[i + half_d] = x0 * sin_t[i] + x1 * cos_t[i];
-                    }
+                sim_rope_kv_append_f16(q.data(), k.data(), v.data(),
+                                       q_rot.data(), kv.k_f16.data(), kv.v_f16.data(), rp);
+                if (eff_splits > 1u) {
+                    sim_decode_attn_f16_split_reduce(q_rot.data(), kv.k_f16.data(), kv.v_f16.data(),
+                                                     attn_ctx.data(), ap);
+                } else {
+                    ref_decode_attn_f16_serial(q_rot.data(), kv.k_f16.data(), kv.v_f16.data(),
+                                               attn_ctx.data(), ap);
                 }
-                for (uint32_t kh = 0; kh < n_kv; ++kh) {
-                    const uint16_t* kh_in = k.data() + static_cast<size_t>(kh) * hd;
-                    const uint16_t* vh_in = v.data() + static_cast<size_t>(kh) * hd;
-                    const size_t base = (static_cast<size_t>(kh) * max_seq_len + pos) * hd;
-                    for (uint32_t i = 0; i < half_d; ++i) {
-                        const float x0 = f16_to_f32(kh_in[i]);
-                        const float x1 = f16_to_f32(kh_in[i + half_d]);
-                        kv.k_f32[base + i]          = x0 * cos_t[i] - x1 * sin_t[i];
-                        kv.k_f32[base + i + half_d] = x0 * sin_t[i] + x1 * cos_t[i];
-                    }
-                    for (uint32_t i = 0; i < hd; ++i) {
-                        kv.v_f32[base + i] = f16_to_f32(vh_in[i]);
-                    }
-                }
-                const uint32_t gqa_ratio = n_h / n_kv;
-                std::vector<float> scores(seq_len);
-                for (uint32_t hh = 0; hh < n_h; ++hh) {
-                    const uint32_t kh = hh / gqa_ratio;
-                    const float* qh = q_rot.data() + static_cast<size_t>(hh) * hd;
-                    float max_s = -std::numeric_limits<float>::infinity();
-                    for (uint32_t t = 0; t < seq_len; ++t) {
-                        const float* kt = kv.k_f32.data() + (static_cast<size_t>(kh) * max_seq_len + t) * hd;
-                        float dot = 0.0f;
-                        for (uint32_t d = 0; d < hd; ++d) dot = std::fma(qh[d], kt[d], dot);
-                        scores[t] = dot * attn_scale;
-                        if (scores[t] > max_s) max_s = scores[t];
-                    }
-                    float sum_e = 0.0f;
-                    for (uint32_t t = 0; t < seq_len; ++t) {
-                        scores[t] = std::exp(scores[t] - max_s);
-                        sum_e += scores[t];
-                    }
-                    const float inv_e = 1.0f / sum_e;
-                    std::vector<float> acc(hd, 0.0f);
-                    for (uint32_t t = 0; t < seq_len; ++t) {
-                        const float w = scores[t] * inv_e;
-                        const float* vt = kv.v_f32.data() + (static_cast<size_t>(kh) * max_seq_len + t) * hd;
-                        for (uint32_t d = 0; d < hd; ++d) acc[d] = std::fma(w, vt[d], acc[d]);
-                    }
-                    uint16_t* out_h = attn_ctx.data() + static_cast<size_t>(hh) * hd;
-                    for (uint32_t d = 0; d < hd; ++d) out_h[d] = f32_to_f16(acc[d]);
+            } else {
+                std::vector<float> q_rot(q_dim);
+                sim_rope_kv_append_f32(q.data(), k.data(), v.data(),
+                                       q_rot.data(), kv.k_f32.data(), kv.v_f32.data(), rp);
+                if (eff_splits > 1u) {
+                    sim_decode_attn_f32_split_reduce(q_rot.data(), kv.k_f32.data(), kv.v_f32.data(),
+                                                     attn_ctx.data(), ap);
+                } else {
+                    ref_decode_attn_f32_serial(q_rot.data(), kv.k_f32.data(), kv.v_f32.data(),
+                                               attn_ctx.data(), ap);
                 }
             }
 
