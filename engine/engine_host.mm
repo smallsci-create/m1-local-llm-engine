@@ -1908,6 +1908,8 @@ int main(int argc, const char* argv[]) {
         else if (arg == "--dump-logits" && i + 1 < argc)      dump_logits_path = argv[++i];
         else if (arg == "--warmup-runs" && i + 1 < argc)      warmup_runs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--eos-stop")                         eos_stop = true;
+        else if (arg == "--teacher-force-ids" && i + 1 < argc) teacher_force_csv = argv[++i];
+        else if (arg == "--dump-step-logits" && i + 1 < argc)  dump_step_logits_path = argv[++i];
     }
     bl_cfg.json = emit_json;
 
