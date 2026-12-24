@@ -78,7 +78,7 @@ class Budget:
 
 def run_engine(args, ckpt, ids_file, ctx, kv, split, max_new, dump=None, warmup=0,
                nocache=False, timeout=1800, prefill_mode="batched", prefill_chunk=CHUNK,
-               tf_file=None, tf_dump=None):
+               tf_file=None, tf_dump=None, profile=False):
     cmd = [args.host_bin, "--e2e-dir", ckpt, "--prompt-ids-file", ids_file,
            "--prefill-len", str(ctx), "--max-new-tokens", str(max_new),
            "--kv-dtype", kv, "--split-kv", split,
@@ -93,6 +93,8 @@ def run_engine(args, ckpt, ids_file, ctx, kv, split, max_new, dump=None, warmup=
         cmd += ["--teacher-forced-ids-file", tf_file]
     if tf_dump:
         cmd += ["--dump-tf-logits", tf_dump]
+    if profile:
+        cmd += ["--profile-kernels"]
     t0 = time.time()
     try:
         p = subprocess.run(cmd, cwd=args.engine_dir, capture_output=True, text=True, timeout=timeout)
@@ -434,7 +436,7 @@ def main():
                 tf_dump = os.path.join(dump_dir, f"qwen3_tf50_{ctx}_logits.bin")
                 np.save(os.path.join(dump_dir, f"qwen3_tf50_{ctx}_mlx_f32_logits.npy"), mlx_rows)
                 log(f"TF_MLX_F32|model={name}|ctx={ctx}|mlx_f32_greedy_n={len(tf_ids)}|tf_ids_hash={tf_hash}|mlx_rows_shape={tuple(mlx_rows.shape)}|mlx_kv={g['kv_dtype']}|prompt_ids_hash={pr['hash']}|tf_ids={','.join(map(str, tf_ids))}")
-                rt = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", 1, prefill_mode="batched", prefill_chunk=CHUNK,
+                rt = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, prefill_mode="batched", prefill_chunk=CHUNK,
                                 tf_file=tf_path, tf_dump=tf_dump, timeout=1800)
                 mt = engine_meta(rt)
                 okp, pip = check_prompt(mt, ctx, pr["hash"])
@@ -598,6 +600,94 @@ def main():
                     log(f"P2_H2H_RATIO|model={name}|ctx={ctx}|phase={phase}|engine_wall_median/mlx_median={ratio:.3f}|ranges_overlap={overlap}|note={'overlapping ranges: treat as tie unless repeated' if overlap else 'ranges do not overlap'}|provenance={PROV}")
         del model_def
 
+    # ================ CHECK 6: opt-in 4K per-kernel GPU profile (separate from H2H) ======
+    log("\n===== CHECK 6: 4K per-kernel GPU profile (--profile-kernels) | PROFILED_CB_SPLIT (not for wall-speed headline) =====")
+    summary["kernel_profile"] = []
+    for name, ckpt in models:
+        ctx = 4096
+        pr = prompts[name][ctx]
+        rp = run_engine(args, ckpt, pr["file"], ctx, "fp16", "auto", G, warmup=1, prefill_mode="batched", prefill_chunk=CHUNK,
+                        profile=True, timeout=2400)
+        j = rp["json"] or {}
+        ok, pinfo = check_prompt(engine_meta(rp), ctx, pr["hash"])
+        kp = j.get("kernel_profile")
+        row = {"model": name, "ctx": ctx, "rc": rp["rc"], "prompt_ok": ok, "kernel_profile": kp,
+               "label": "PROFILED_CB_SPLIT (not for wall-speed headline)",
+               "engine_prefill_wall_ms": j.get("prefill_wall_ms"), "engine_decode_wall_tok_s": j.get("decode_wall_tok_s")}
+        if rp["rc"] != 0 or not kp:
+            row["status"] = "ENGINE_ERROR" if rp["rc"] != 0 else "NO_KERNEL_PROFILE"
+            log(rp["stdout"][-2000:], rp["stderr"][-2000:])
+        else:
+            row["status"] = "OK"
+        summary["kernel_profile"].append(row)
+        log(f"KP_RUN|model={name}|ctx={ctx}|rc={rp['rc']}|prompt_ok={ok}|{pinfo}|status={row['status']}|label=PROFILED_CB_SPLIT (not for wall-speed headline)|provenance={PROV}")
+        for l in rp["stdout"].splitlines():
+            if "KERNEL_PROFILE" in l or l.strip().startswith(("PREFILL", "DECODE", "total")) or "NOTE:" in l or l.strip().startswith("embed") :
+                log(f"KP_STDOUT|model={name}|ctx={ctx}|{l.rstrip()}")
+        if kp:
+            log(f"KP_META|model={name}|ctx={ctx}|timer={kp.get('timer')}|profiled_command_buffers={kp.get('profiled_command_buffers')}")
+            for phase in ("prefill", "decode"):
+                ph = kp.get(phase) or {}
+                log(f"KP_TABLE|model={name}|ctx={ctx}|phase={phase}|units={ph.get('units')}|bucket | gpu_ms | pct_gpu | wall_ms | calls")
+                for bname, b in ph.items():
+                    if bname == "units" or not isinstance(b, dict):
+                        continue
+                    log(f"KP_ROW|model={name}|ctx={ctx}|phase={phase}|{bname}|gpu_ms={b.get('gpu_ms')}|pct={b.get('pct')}|wall_ms={b.get('wall_ms')}|calls={b.get('calls')}|PROFILED_CB_SPLIT (not for wall-speed headline)")
+
+    # ================ CHECK 7: 4K decode ablation fp32/split0 vs fp16/split0 vs fp16/split-auto ======
+    log("\n===== CHECK 7: 4K decode ablation (batched C=64 prefill, max_new=50, 1 warm-up + 3 measured runs per config, unprofiled) =====")
+    summary["decode_ablation_4k"] = []
+    for name, ckpt in models:
+        ctx = 4096
+        pr = prompts[name][ctx]
+        cfg_rows = {}
+        for cfg, kv, split in [("fp32/split0", "fp32", "0"), ("fp16/split0", "fp16", "0"), ("fp16/split-auto", "fp16", "auto")]:
+            rw = run_engine(args, ckpt, pr["file"], ctx, kv, split, G, warmup=1, prefill_mode="batched", prefill_chunk=CHUNK, timeout=2400)
+            log(f"ABL4K_WARMUP|model={name}|ctx={ctx}|cfg={cfg}|rc={rw['rc']}|proc_wall_s={rw['proc_wall_s']:.1f}")
+            runs = []
+            for rep in range(3):
+                r = run_engine(args, ckpt, pr["file"], ctx, kv, split, G, warmup=1, prefill_mode="batched", prefill_chunk=CHUNK, timeout=2400)
+                j = engine_meta(r)
+                ok, pinfo = check_prompt(j, ctx, pr["hash"])
+                rr = {"rep": rep, "rc": r["rc"], "prompt_ok": ok, "kv_dtype": j.get("kv_dtype"), "split_kv": j.get("split_kv"), "split_kv_eff": j.get("split_kv_eff"),
+                      "kv_bytes": j.get("kv_bytes"), "prefill_mode": j.get("prefill_mode"), "prefill_chunk_size": j.get("prefill_chunk_size"),
+                      "prefill_wall_ms": fnum(j.get("prefill_wall_ms")),
+                      "decode_wall_tok_s": fnum(j.get("decode_wall_tok_s")), "decode_gpu_tok_s": fnum(j.get("decode_gpu_tok_s")),
+                      "decode_wall_ms_tok": fnum(j.get("decode_wall_ms_tok")), "decode_gpu_ms_tok": fnum(j.get("decode_gpu_ms_tok")),
+                      "decode_steps": j.get("decode_steps"), "gen": r["gen"]}
+                runs.append(rr)
+                log(f"ABL4K_RUN|model={name}|ctx={ctx}|cfg={cfg}|rep={rep}|rc={r['rc']}|prompt_ok={ok}|{pinfo}|kv_dtype={rr['kv_dtype']}|split_kv={rr['split_kv']}|split_kv_eff={rr['split_kv_eff']}|kv_bytes={rr['kv_bytes']}"
+                    f"|prefill_mode={rr['prefill_mode']}|prefill_chunk_size={rr['prefill_chunk_size']}|prefill_wall_ms={fmt(rr['prefill_wall_ms'])}"
+                    f"|decode_steps={rr['decode_steps']}|decode_wall_tok_s={fmt(rr['decode_wall_tok_s'])}|decode_gpu_tok_s={fmt(rr['decode_gpu_tok_s'])}|decode_wall_ms_tok={fmt(rr['decode_wall_ms_tok'], 3)}|decode_gpu_ms_tok={fmt(rr['decode_gpu_ms_tok'], 3)}|first_tok={r['gen'][0] if r['gen'] else None}|proc_wall_s={r['proc_wall_s']:.1f}|provenance={PROV}")
+                if r["rc"] != 0:
+                    log(r["stdout"][-1500:], r["stderr"][-1500:])
+            res = {"model": name, "ctx": ctx, "cfg": cfg, "runs": runs, "warmup_rc": rw["rc"],
+                   "all_ok": all(x["rc"] == 0 and x["prompt_ok"] for x in runs)}
+            for key in ("decode_wall_tok_s", "decode_gpu_tok_s", "decode_wall_ms_tok", "decode_gpu_ms_tok", "prefill_wall_ms"):
+                md_, lo, hi = med_range([x[key] for x in runs if x["rc"] == 0])
+                res[key] = {"median": md_, "min": lo, "max": hi}
+            gm = [greedy_match(runs[0]["gen"], x["gen"])[0] for x in runs[1:]] if runs else []
+            res["gen_consistent_with_rep0"] = gm
+            summary["decode_ablation_4k"].append(res)
+            cfg_rows[cfg] = res
+        base = cfg_rows.get("fp32/split0", {}).get("decode_wall_tok_s", {}).get("median")
+        for cfg, res in cfg_rows.items():
+            d = res["decode_wall_tok_s"]
+            sp = (d["median"] / base) if (base and d["median"]) else None
+            log(f"ABL4K_SUMMARY|model={name}|ctx={ctx}|cfg={cfg}|all_ok={res['all_ok']}"
+                f"|decode_wall_tok_s={fmt(d['median'])} [{fmt(d['min'])}-{fmt(d['max'])}]"
+                f"|decode_gpu_tok_s={fmt(res['decode_gpu_tok_s']['median'])} [{fmt(res['decode_gpu_tok_s']['min'])}-{fmt(res['decode_gpu_tok_s']['max'])}]"
+                f"|decode_wall_ms_tok={fmt(res['decode_wall_ms_tok']['median'], 3)} [{fmt(res['decode_wall_ms_tok']['min'], 3)}-{fmt(res['decode_wall_ms_tok']['max'], 3)}]"
+                f"|decode_gpu_ms_tok={fmt(res['decode_gpu_ms_tok']['median'], 3)}|prefill_wall_ms_median={fmt(res['prefill_wall_ms']['median'])}"
+                f"|decode_wall_speedup_vs_fp32_split0={fmt(sp, 3)}|gen_consistent_with_rep0={res['gen_consistent_with_rep0']}|provenance={PROV}")
+        # cross-config greedy agreement (numerical differences can change tokens)
+        names_cfg = list(cfg_rows.keys())
+        for i in range(len(names_cfg)):
+            for k in range(i + 1, len(names_cfg)):
+                g1 = cfg_rows[names_cfg[i]]["runs"][0]["gen"]; g2 = cfg_rows[names_cfg[k]]["runs"][0]["gen"]
+                m, n, fd = greedy_match(g1, g2)
+                log(f"ABL4K_GREEDY|model={name}|ctx={ctx}|{names_cfg[i]}_vs_{names_cfg[k]}|match={m}/{n}|first_div={fd}")
+
     # ---------------- final tables ---------------------------------------------------
     log("\n===== FINAL TABLE: CHECK 2 batched (C=64) vs sequential parity =====")
     log("model | ctx | step0 rel_l2 | max_abs | top1 bat/seq | greedy match | first_div | status | bat mode/chunk | seq mode/chunk | bat prefill ms | seq prefill ms | prompt_ids_hash")
@@ -627,10 +717,46 @@ def main():
                                             ("decode", "engine_decode_wall", "engine_decode_gpu", "mlx_decode", "engine_decode_wall_ms_tok", "mlx_decode_ms_tok")]:
             a, b, c = r[ew], r[eg], r[mk]
             log(f"{r['model']} | {r['ctx']} | {phase} | {fmt(a['median'])} [{fmt(a['min'])}-{fmt(a['max'])}] | {fmt(b['median'])} [{fmt(b['min'])}-{fmt(b['max'])}] | {fmt(c['median'])} [{fmt(c['min'])}-{fmt(c['max'])}] | {fmt(r[ems]['median'], 3)} | {fmt(r[mms]['median'], 3)} | {r['engine_kv']} | {r['mlx_kv_dtype']} | {r['engine_prefill_mode']} | {r['mlx_prefill_mode']} | {r['pairs']}")
+    log("\n===== FINAL TABLE: CHECK 7 4K decode ablation (median [min-max], 3 measured runs) =====")
+    log("model | cfg | decode wall tok/s | decode gpu tok/s | decode wall ms/tok | all_ok")
+    for r in summary["decode_ablation_4k"]:
+        d = r["decode_wall_tok_s"]; g_ = r["decode_gpu_tok_s"]; m_ = r["decode_wall_ms_tok"]
+        log(f"{r['model']} | {r['cfg']} | {fmt(d['median'])} [{fmt(d['min'])}-{fmt(d['max'])}] | {fmt(g_['median'])} [{fmt(g_['min'])}-{fmt(g_['max'])}] | {fmt(m_['median'], 3)} [{fmt(m_['min'], 3)}-{fmt(m_['max'], 3)}] | {r['all_ok']}")
+    log("\n===== CHECK 6 status (PROFILED_CB_SPLIT, not for wall-speed headline) =====")
+    for r in summary["kernel_profile"]:
+        log(f"KP_STATUS|model={r['model']}|ctx={r['ctx']}|status={r['status']}")
+
+    failures = []
+    for r in summary["bat_vs_seq"]:
+        if r.get("status") != "PASS":
+            failures.append(f"check2 {r['model']} ctx={r['ctx']} status={r.get('status')}")
+    if len(summary["bat_vs_seq"]) != len(models) * len(CTXS):
+        failures.append(f"check2 incomplete rows={len(summary['bat_vs_seq'])}")
+    for r in summary["logit_parity"]:
+        if r.get("status") != "PASS":
+            failures.append(f"check3 {r['model']} ctx={r['ctx']} status={r.get('status')}")
+    if len(summary["logit_parity"]) != len(models) * len(CTXS):
+        failures.append(f"check3 incomplete rows={len(summary['logit_parity'])}")
+    tf_rows = summary["qwen3_teacher_forced"]
+    if len(tf_rows) != 2:
+        failures.append(f"check4 incomplete rows={len(tf_rows)}")
+    for r in tf_rows:
+        if "steps_le_0005" not in r or r.get("status") != "OK" or not r.get("tf_ids_hash_match"):
+            failures.append(f"check4 ctx={r['ctx']} status={r.get('status')}")
+    summary["failures"] = failures
+    summary["exit_code"] = 1 if failures else 0
     summary["elapsed_s"] = budget.elapsed()
     with open(os.path.join(args.out_dir, "summary_batched_prefill.json"), "w") as fh:
         json.dump(summary, fh, indent=2, default=str)
     log(f"\n[DONE] harness elapsed {budget.elapsed():.0f} s | provenance={PROV}")
+
+    if failures:
+        for f in failures:
+            log(f"HARNESS_FAILURE|{f}")
+        log(f"HARNESS_EXIT|rc=1|failures={len(failures)}")
+        sys.exit(1)
+    log("HARNESS_EXIT|rc=0|failures=0")
+
 
 
 if __name__ == "__main__":

@@ -826,7 +826,18 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
         return 1;
     }
 
-    const uint32_t max_seq = static_cast<uint32_t>(prompt_ids.size()) + max_new_tokens + 16u;
+    // Resolve teacher-forced IDs BEFORE sizing the KV cache so that
+    // --max-new-tokens 1 with N_tf = 50 cannot under-allocate max_seq.
+    std::vector<uint32_t> tf_ids_early;
+    if (!teacher_force_csv.empty() || !teacher_force_file.empty()) {
+        std::string tferr;
+        if (!resolve_teacher_forced_ids(teacher_force_csv, teacher_force_file, tf_ids_early, tferr)) {
+            std::fprintf(stderr, "[ERROR] %s\n", tferr.c_str());
+            return 1;
+        }
+    }
+    const uint32_t max_seq = static_cast<uint32_t>(
+        compute_kv_max_seq(prompt_ids.size(), max_new_tokens, tf_ids_early.size()));
     E2eQ4Model model;
     std::string err;
     const auto t_load0 = std::chrono::steady_clock::now();
@@ -906,14 +917,7 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
     }
 
     if (!teacher_force_csv.empty() || !teacher_force_file.empty()) {
-        std::vector<uint32_t> tf_ids;
-        {
-            std::string tferr;
-            if (!resolve_teacher_forced_ids(teacher_force_csv, teacher_force_file, tf_ids, tferr)) {
-                std::fprintf(stderr, "[ERROR] %s\n", tferr.c_str());
-                return 1;
-            }
-        }
+        std::vector<uint32_t> tf_ids = tf_ids_early; // resolved before KV-cache sizing
         const std::string tf_ids_hash = fnv1a64_prompt_ids_hex(tf_ids);
         std::ofstream tfofs;
         if (!dump_step_logits_path.empty()) {

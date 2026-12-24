@@ -867,7 +867,7 @@ jobs:
             --budget-min 50 --pairs 4 --gen-tokens 50 2>&1 | tee ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
           rc=${PIPESTATUS[0]}
           echo "bench_rc=$rc" | tee -a ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
-          grep -h -E '^(BP_|TF_|FREE_GREEDY|P2_|PROMPT|VERSIONS|BUDGET|MLX_)' ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt > ci_logs_h2h/h2h_06_summary_lines.txt || true
+          grep -h -E '^(BP_|TF_|FREE_GREEDY|P2_|PROMPT|VERSIONS|BUDGET|MLX_|KP_|ABL4K_|HARNESS_)' ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt > ci_logs_h2h/h2h_06_summary_lines.txt || true
           exit $rc
 
       - name: Upload ctx head-to-head logs

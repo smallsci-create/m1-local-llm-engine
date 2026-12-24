@@ -18,6 +18,7 @@
 #include <random>
 #include <string>
 #include <vector>
+#include <fstream>
 
 using namespace a7;
 
@@ -1923,6 +1924,49 @@ static void test_prefill_and_tf_cli_parsing() {
            ok ? "batched|sequential, chunk 1..4096, tf-ids file + mutual exclusion ok" : "FAIL");
 }
 
+static void test_tf_kv_max_seq_sizing() {
+    // Regression: teacher-forced KV-cache sizing. Old formula
+    //   max_seq = prompt_len + max_new_tokens + 16
+    // ignored tf_len and failed at teacher-forced step 17 with --max-new-tokens 1, N_tf = 50.
+    bool ok = true;
+    char buf[256];
+    const size_t prompt_lens[] = {5u, 37u, 512u, 2048u, 4096u};
+    const size_t tf_len = 50u;
+    const size_t max_new = 1u;
+    size_t checked = 0u;
+    for (size_t pl : prompt_lens) {
+        const size_t max_seq = compute_kv_max_seq(pl, max_new, tf_len);
+        // Highest KV position written by TF mode: prompt_len + (tf_len - 1) - 1 = prompt_len + tf_len - 2.
+        const size_t last_tf_pos = pl + tf_len - 2u;
+        ok = ok && (max_seq >= pl + tf_len + 16u);
+        ok = ok && (last_tf_pos < max_seq);
+        // Old formula under-allocates for this case (documents the bug).
+        const size_t old_max_seq = pl + max_new + 16u;
+        ok = ok && !(last_tf_pos < old_max_seq);
+        // Non-TF runs keep the original sizing exactly.
+        ok = ok && (compute_kv_max_seq(pl, 32u, 0u) == pl + 32u + 16u);
+        // TF shorter than max_new_tokens keeps the generation-sized cache.
+        ok = ok && (compute_kv_max_seq(pl, 64u, tf_len) == pl + 64u + 16u);
+        ++checked;
+    }
+    // Resolve from a real teacher-forced ids file of 50 ids, then size.
+    const std::string tf_path = "/tmp/a7_test_tf_kv_sizing_ids.txt";
+    {
+        std::ofstream ofs(tf_path);
+        for (size_t i = 0; i < tf_len; ++i) ofs << (100u + i) << ((i + 1u < tf_len) ? "," : "\n");
+    }
+    std::vector<uint32_t> tf_ids;
+    std::string err;
+    ok = ok && resolve_teacher_forced_ids("", tf_path, tf_ids, err) && (tf_ids.size() == tf_len);
+    std::remove(tf_path.c_str());
+    const size_t ms_4k = compute_kv_max_seq(4096u, max_new, tf_ids.size());
+    ok = ok && (ms_4k == 4096u + 50u + 16u);
+    std::snprintf(buf, sizeof(buf),
+                  "%zu prompt lens (incl. 4096): max_new=1,N_tf=50 -> max_seq>=prompt+66 (4K: %zu); old formula prompt+17 under-allocates",
+                  checked, ms_4k);
+    record("Teacher-forced KV max_seq sizing (--max-new-tokens 1, N_tf=50)", ok, ok ? buf : "FAIL");
+}
+
 int main() {
     std::mt19937 rng(20261223u);
 
@@ -2006,6 +2050,7 @@ int main() {
     test_batched_prefill_q4_gemm(rng);
     test_batched_prefill_causal_attn(rng);
     test_prefill_and_tf_cli_parsing();
+    test_tf_kv_max_seq_sizing();
 
     // Summary table
     std::printf("\n==========================================================================================\n");

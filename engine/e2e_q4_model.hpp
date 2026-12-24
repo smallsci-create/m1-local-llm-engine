@@ -166,6 +166,19 @@ inline bool resolve_e2e_prompt_ids(const std::string& prompt_ids_csv,
 }
 
 
+// KV-cache sequence capacity for E2E runs (engine_host.mm Metal + model_runner.cpp CPU).
+// Teacher-forced mode feeds up to tf_len tokens after the prompt (tf_len - 1 forwards),
+// which can exceed --max-new-tokens (e.g. --max-new-tokens 1 with N_tf = 50), so the
+// continuation length is max(max_new_tokens, tf_len). Non-teacher-forced runs pass
+// tf_len = 0 and get the original prompt_len + max_new_tokens + safety_margin.
+inline size_t compute_kv_max_seq(size_t prompt_len,
+                                size_t max_new_tokens,
+                                size_t tf_len,
+                                size_t safety_margin = 16u) {
+    const size_t continuation = std::max<size_t>(max_new_tokens, tf_len);
+    return prompt_len + continuation + safety_margin;
+}
+
 // Resolve teacher-forced continuation token IDs from CSV or file.
 //   - --teacher-force-ids / --teacher-forced-ids and --teacher-force-ids-file / --teacher-forced-ids-file
 //     are mutually exclusive.
