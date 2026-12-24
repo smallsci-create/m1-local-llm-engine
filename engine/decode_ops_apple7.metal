@@ -412,3 +412,134 @@ kernel void decode_attn_reduce(
     const float val = (l_global > 0.0f) ? (acc / l_global) : 0.0f;
     out[(ulong)head * (ulong)params.head_dim + tid] = half(val);
 }
+
+// -----------------------------------------------------------------------------
+// Kernel 7: add_residual_f16
+//   x[i] = half(float(x[i]) + float(residual[i]))
+//   Grid: threadgroups = (ceil(dim / 256), 1, 1), threads_per_tg = (256, 1, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void add_residual_f16(
+    device       half*          x        [[buffer(0)]],
+    device const half*          residual [[buffer(1)]],
+    constant     SiluMulParams& params   [[buffer(2)]],
+    uint gid                             [[thread_position_in_grid]]
+) {
+    if (gid < params.n) {
+        x[gid] = half(float(x[gid]) + float(residual[gid]));
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 8: rope_kv_append_f32
+//   FP32-KV baseline for real-weight E2E decode (avoids Q8 K-bias outlier error).
+//   Applies NeoX split-half RoPE to Q -> q_rot_f32[n_heads, head_dim] and
+//   K -> k_cache_f32[n_kv_heads, max_seq_len, head_dim], and appends V into
+//   v_cache_f32[n_kv_heads, max_seq_len, head_dim] at position params.pos.
+//   Grid: threadgroups = (n_heads + n_kv_heads, 1, 1), threads_per_tg = (128, 1, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void rope_kv_append_f32(
+    device const half*         q_in        [[buffer(0)]],
+    device const half*         k_in        [[buffer(1)]],
+    device const half*         v_in        [[buffer(2)]],
+    device       float*        q_rot_f32   [[buffer(3)]],
+    device       float*        k_cache_f32 [[buffer(4)]],
+    device       float*        v_cache_f32 [[buffer(5)]],
+    constant     RopeKvParams& params      [[buffer(6)]],
+    uint3 tg_id                            [[threadgroup_position_in_grid]],
+    uint  tid                              [[thread_index_in_threadgroup]]
+) {
+    const uint head_dim = params.head_dim;
+    const uint half_d = head_dim >> 1u;
+    if (tid >= half_d) {
+        return;
+    }
+
+    const float freq = 1.0f / pow(params.rope_theta, float(2u * tid) / float(head_dim));
+    const float ang  = float(params.pos) * params.rope_scale * freq;
+    const float c    = cos(ang);
+    const float s    = sin(ang);
+
+    if (tg_id.x < params.n_heads) {
+        const ulong base = (ulong)tg_id.x * (ulong)head_dim;
+        const float x0 = float(q_in[base + tid]);
+        const float x1 = float(q_in[base + tid + half_d]);
+        q_rot_f32[base + tid]          = fma(x0, c, -x1 * s);
+        q_rot_f32[base + tid + half_d] = fma(x0, s,  x1 * c);
+    } else {
+        const uint kv_h = tg_id.x - params.n_heads;
+        if (kv_h >= params.n_kv_heads) {
+            return;
+        }
+        const ulong in_base = (ulong)kv_h * (ulong)head_dim;
+        const ulong cache_base = ((ulong)kv_h * (ulong)params.max_seq_len + (ulong)params.pos) * (ulong)head_dim;
+
+        const float k0 = float(k_in[in_base + tid]);
+        const float k1 = float(k_in[in_base + tid + half_d]);
+        k_cache_f32[cache_base + tid]          = fma(k0, c, -k1 * s);
+        k_cache_f32[cache_base + tid + half_d] = fma(k0, s,  k1 * c);
+
+        v_cache_f32[cache_base + tid]          = float(v_in[in_base + tid]);
+        v_cache_f32[cache_base + tid + half_d] = float(v_in[in_base + tid + half_d]);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 9: decode_attn_f32
+//   Exact FP32 online-softmax GQA decode attention over FP32 KV cache.
+//   1 simdgroup (32 lanes) per Q head; supports head_dim multiple of 32 <= 256.
+//   Grid: threadgroups = (n_heads, 1, 1), threads_per_tg = (32, 1, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void decode_attn_f32(
+    device const float*            q_rot_f32   [[buffer(0)]],
+    device const float*            k_cache_f32 [[buffer(1)]],
+    device const float*            v_cache_f32 [[buffer(2)]],
+    device       half*             out_f16     [[buffer(3)]],
+    constant     DecodeAttnParams& params      [[buffer(4)]],
+    uint3 tg_id                                [[threadgroup_position_in_grid]],
+    uint  lane                                 [[thread_index_in_simdgroup]]
+) {
+    const uint h = tg_id.x;
+    if (h >= params.n_heads) {
+        return;
+    }
+    const uint head_dim = params.head_dim;
+    const uint chunks = head_dim / A7_SIMD_WIDTH; // 2 for hd=64, 4 for hd=128, up to 8 for hd=256
+    const uint gqa_ratio = params.n_heads / params.n_kv_heads;
+    const uint kv_h = h / gqa_ratio;
+
+    float q_reg[8];
+    float acc_reg[8];
+    for (uint j = 0; j < chunks; ++j) {
+        q_reg[j] = q_rot_f32[(ulong)h * (ulong)head_dim + j * A7_SIMD_WIDTH + lane];
+        acc_reg[j] = 0.0f;
+    }
+
+    const ulong kv_head_base = (ulong)kv_h * (ulong)params.max_seq_len * (ulong)head_dim;
+    float m = -3.402823466e+38f;
+    float l_sum = 0.0f;
+
+    for (uint t = 0; t < params.seq_len; ++t) {
+        const ulong tok_base = kv_head_base + (ulong)t * (ulong)head_dim;
+        float dot = 0.0f;
+        for (uint j = 0; j < chunks; ++j) {
+            dot = fma(q_reg[j], k_cache_f32[tok_base + j * A7_SIMD_WIDTH + lane], dot);
+        }
+        const float score = simd_sum(dot) * params.scale;
+        const float m_new = max(m, score);
+        const float alpha = exp(m - m_new);
+        const float p = exp(score - m_new);
+        l_sum = l_sum * alpha + p;
+        for (uint j = 0; j < chunks; ++j) {
+            acc_reg[j] = fma(p, v_cache_f32[tok_base + j * A7_SIMD_WIDTH + lane], acc_reg[j] * alpha);
+        }
+        m = m_new;
+    }
+
+    const float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint j = 0; j < chunks; ++j) {
+        out_f16[(ulong)h * (ulong)head_dim + j * A7_SIMD_WIDTH + lane] = half(acc_reg[j] * inv_l);
+    }
+}

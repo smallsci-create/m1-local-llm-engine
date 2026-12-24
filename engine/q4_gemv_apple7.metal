@@ -272,3 +272,124 @@ kernel void q4_g64_moe_gate_up_silu_f16(
         }
     }
 }
+
+// -----------------------------------------------------------------------------
+// Kernel 4: q4_g64_gemv_bias_f16
+//   y[M] = half(W_q4[M, K/64] * x[K] + bias[M])
+//   Used for Qwen2 / Qwen2.5 Q/K/V projections with additive F16 bias.
+//   Grid: threadgroups = (ceil(M / 16), 1, 1), threads_per_tg = (32, 4, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void q4_g64_gemv_bias_f16(
+    device const Q4G64Block* W       [[buffer(0)]],
+    device const half*       x       [[buffer(1)]],
+    device       half*       y       [[buffer(2)]],
+    constant     GemvParams& params  [[buffer(3)]],
+    device const half*       bias    [[buffer(4)]],
+    uint3 tg_id                      [[threadgroup_position_in_grid]],
+    uint  sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint  lane                       [[thread_index_in_simdgroup]]
+) {
+    const uint base_row = tg_id.x * ROWS_PER_TG + sg_id * ROWS_PER_SG;
+    if (base_row >= params.M) {
+        return;
+    }
+
+    const uint nb = params.num_blocks_per_row;
+    const uint valid_rows = min(ROWS_PER_SG, params.M - base_row);
+
+    device const Q4G64Block* row_ptr[ROWS_PER_SG];
+    #pragma unroll
+    for (uint r = 0; r < ROWS_PER_SG; ++r) {
+        const uint row_idx = base_row + min(r, valid_rows - 1u);
+        row_ptr[r] = W + (ulong)row_idx * (ulong)nb;
+    }
+
+    float acc[ROWS_PER_SG] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    device const half2* x2 = reinterpret_cast<device const half2*>(x);
+
+    for (uint b = 0; b < nb; ++b) {
+        const half2 xv = x2[b * A7_SIMD_WIDTH + lane];
+        const float x0 = float(xv.x);
+        const float x1 = float(xv.y);
+        const float sum_x = x0 + x1;
+
+        #pragma unroll
+        for (uint r = 0; r < ROWS_PER_SG; ++r) {
+            device const Q4G64Block& blk = row_ptr[r][b];
+            const uchar packed = blk.qs[lane];
+            const float q0 = float(packed & 0x0Fu);
+            const float q1 = float(packed >> 4u);
+            const float dot_q = fma(q0, x0, q1 * x1);
+            acc[r] = fma(float(blk.scale), dot_q, fma(float(blk.bias), sum_x, acc[r]));
+        }
+    }
+
+    #pragma unroll
+    for (uint r = 0; r < ROWS_PER_SG; ++r) {
+        const float sum = simd_sum(acc[r]);
+        if (lane == 0u && r < valid_rows) {
+            y[base_row + r] = half(sum + float(bias[base_row + r]));
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Kernel 5: q4_g64_gemv_f32
+//   y_f32[M] = float(W_q4[M, K/64] * x[K])
+//   Used for full-vocab LM head logits in FP32 (avoids FP16 logit truncation).
+//   Grid: threadgroups = (ceil(M / 16), 1, 1), threads_per_tg = (32, 4, 1)
+//   TG memory: 0 bytes
+// -----------------------------------------------------------------------------
+kernel void q4_g64_gemv_f32(
+    device const Q4G64Block* W       [[buffer(0)]],
+    device const half*       x       [[buffer(1)]],
+    device       float*      y       [[buffer(2)]],
+    constant     GemvParams& params  [[buffer(3)]],
+    uint3 tg_id                      [[threadgroup_position_in_grid]],
+    uint  sg_id                      [[simdgroup_index_in_threadgroup]],
+    uint  lane                       [[thread_index_in_simdgroup]]
+) {
+    const uint base_row = tg_id.x * ROWS_PER_TG + sg_id * ROWS_PER_SG;
+    if (base_row >= params.M) {
+        return;
+    }
+
+    const uint nb = params.num_blocks_per_row;
+    const uint valid_rows = min(ROWS_PER_SG, params.M - base_row);
+
+    device const Q4G64Block* row_ptr[ROWS_PER_SG];
+    #pragma unroll
+    for (uint r = 0; r < ROWS_PER_SG; ++r) {
+        const uint row_idx = base_row + min(r, valid_rows - 1u);
+        row_ptr[r] = W + (ulong)row_idx * (ulong)nb;
+    }
+
+    float acc[ROWS_PER_SG] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    device const half2* x2 = reinterpret_cast<device const half2*>(x);
+
+    for (uint b = 0; b < nb; ++b) {
+        const half2 xv = x2[b * A7_SIMD_WIDTH + lane];
+        const float x0 = float(xv.x);
+        const float x1 = float(xv.y);
+        const float sum_x = x0 + x1;
+
+        #pragma unroll
+        for (uint r = 0; r < ROWS_PER_SG; ++r) {
+            device const Q4G64Block& blk = row_ptr[r][b];
+            const uchar packed = blk.qs[lane];
+            const float q0 = float(packed & 0x0Fu);
+            const float q1 = float(packed >> 4u);
+            const float dot_q = fma(q0, x0, q1 * x1);
+            acc[r] = fma(float(blk.scale), dot_q, fma(float(blk.bias), sum_x, acc[r]));
+        }
+    }
+
+    #pragma unroll
+    for (uint r = 0; r < ROWS_PER_SG; ++r) {
+        const float sum = simd_sum(acc[r]);
+        if (lane == 0u && r < valid_rows) {
+            y[base_row + r] = sum;
+        }
+    }
+}

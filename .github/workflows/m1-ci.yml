@@ -341,6 +341,29 @@ jobs:
           cat "$log"
           exit $rc_all
 
+      # (b2) Real-weight Metal E2E (FP32 KV) vs independent mlx-lm cross-check -----
+      - name: "(b2) Metal E2E Qwen2.5-0.5B-Instruct-4bit (FP32 KV) vs mlx-lm [CI_MEASURED_M1]"
+        id: e2e_metal
+        run: |
+          set -uo pipefail
+          mkdir -p /tmp/qwen25_05b_4bit ci_logs
+          BASE="https://huggingface.co/mlx-community/Qwen2.5-0.5B-Instruct-4bit/resolve/main"
+          for f in config.json tokenizer.json tokenizer_config.json vocab.json merges.txt special_tokens_map.json added_tokens.json model.safetensors.index.json model.safetensors; do
+            if [ ! -f "/tmp/qwen25_05b_4bit/$f" ]; then
+              curl -fL --retry 3 -sS "$BASE/$f" -o "/tmp/qwen25_05b_4bit/$f.tmp" && mv "/tmp/qwen25_05b_4bit/$f.tmp" "/tmp/qwen25_05b_4bit/$f"
+            fi
+          done
+          ls -lh /tmp/qwen25_05b_4bit
+          python3 -m venv /tmp/venv_mlx
+          /tmp/venv_mlx/bin/pip install --quiet --upgrade pip
+          /tmp/venv_mlx/bin/pip install --quiet mlx-lm
+          /tmp/venv_mlx/bin/python3 tools/verify_e2e_metal_vs_mlx.py \
+            --ckpt-dir /tmp/qwen25_05b_4bit \
+            --host-bin "$PWD/ci_build/engine_host" \
+            --engine-dir "$PWD/engine" 2>&1 | tee ci_logs/09c_metal_e2e_mlx.txt
+          rc=${PIPESTATUS[0]}
+          echo "e2e_metal_rc=$rc" >> "$GITHUB_OUTPUT"
+          exit $rc
       # (c) bandwidth probe --------------------------------------------------------
       - name: "(c) Build and run m1_instrumentation/m1_bandwidth_probe.mm [CI_MEASURED_M1]"
         id: probe
