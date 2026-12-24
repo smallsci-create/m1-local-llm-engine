@@ -70,6 +70,10 @@ on:
         description: "Timed seconds for m1_bandwidth_probe (default 30)"
         type: string
         default: "30"
+      run_verify_k123:
+        description: "Run 1/2/3-token verify timing harness (verify_k123_bench, 3 repeats, Qwen2.5-0.5B + Qwen3-0.6B) [CI_MEASURED_M1]"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -677,3 +681,98 @@ jobs:
         run: |
           echo "16B MoE DeepSeek-V2-Lite (~9 GB) is skipped: it does not fit the 7 GB macos-14 runner."
           echo "Re-dispatch with run_16b_moe=true, larger_runner=true and runner_label set to a larger runner."
+
+  # ---------------------------------------------------------------------------
+  # (f) Optional: 1/2/3-token verify timing (speculative decoding break-even input)
+  #     Benchmark-only harness from custom-algo-lab/specs/verify_k123_bench.patch,
+  #     applied to the ephemeral CI checkout only. Dense Qwen models, FP32 random KV.
+  #     CI_MEASURED_M1 = virtualized; directional until a bare-metal MEASURED_M1 run.
+  # ---------------------------------------------------------------------------
+  verify-k123:
+    name: "Optional: k=1/2/3 verify timing, 3 repeats (CI_MEASURED_M1)"
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_verify_k123 }}
+    runs-on: ${{ inputs.runner_label || 'macos-15' }}
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Runner provenance
+        run: |
+          set -euo pipefail
+          mkdir -p ci_logs_vk123
+          {
+            echo "commit=${GITHUB_SHA:-unknown}"
+            echo "runner_label=${{ inputs.runner_label || 'macos-15' }}"
+            echo "chip_brand=$(sysctl -n machdep.cpu.brand_string 2>/dev/null || echo unknown)"
+            echo "hw_model=$(sysctl -n hw.model 2>/dev/null || echo unknown)"
+            echo "mem_bytes=$(sysctl -n hw.memsize 2>/dev/null || echo unknown)"
+            echo "ncpu=$(sysctl -n hw.ncpu 2>/dev/null || echo unknown)"
+            echo "provenance=CI_MEASURED_M1 (virtualized GitHub-hosted runner; NOT bare-metal MEASURED_M1)"
+            sw_vers || true
+            xcodebuild -version || true
+          } | tee ci_logs_vk123/vk123_00_runner_provenance.txt
+
+      - name: Apply verify_k123_bench.patch and build (make m1-verify-k123)
+        run: |
+          set -euo pipefail
+          git apply --check -v custom-algo-lab/specs/verify_k123_bench.patch
+          git apply custom-algo-lab/specs/verify_k123_bench.patch
+          cd engine && make m1-verify-k123 2>&1 | tee ../ci_logs_vk123/vk123_01_build.txt
+
+      - name: Download Qwen2.5-0.5B-Instruct-4bit and Qwen3-0.6B-4bit (same method/paths as step b2)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/qwen25_05b_4bit /tmp/qwen3_06b_4bit
+          dl_model() {
+            local repo="$1" dst="$2"
+            local base="https://huggingface.co/$repo/resolve/main"
+            for f in config.json tokenizer.json tokenizer_config.json vocab.json merges.txt special_tokens_map.json added_tokens.json model.safetensors.index.json model.safetensors; do
+              if [ ! -f "$dst/$f" ]; then
+                curl -fL --retry 3 -sS "$base/$f" -o "$dst/$f.tmp" && mv "$dst/$f.tmp" "$dst/$f" || rm -f "$dst/$f.tmp"
+              fi
+            done
+            ls -lh "$dst"
+          }
+          dl_model "mlx-community/Qwen2.5-0.5B-Instruct-4bit" /tmp/qwen25_05b_4bit
+          dl_model "mlx-community/Qwen3-0.6B-4bit"            /tmp/qwen3_06b_4bit
+          # Name the checkpoint dirs as the model names so VK123 log lines carry the model name.
+          CKPT_DIR="$PWD/checkpoints"
+          mkdir -p "$CKPT_DIR"
+          ln -sfn /tmp/qwen25_05b_4bit "$CKPT_DIR/Qwen2.5-0.5B-Instruct-4bit"
+          ln -sfn /tmp/qwen3_06b_4bit  "$CKPT_DIR/Qwen3-0.6B-4bit"
+          test -f "$CKPT_DIR/Qwen2.5-0.5B-Instruct-4bit/config.json"
+          test -f "$CKPT_DIR/Qwen3-0.6B-4bit/config.json"
+          ls -lL "$CKPT_DIR/Qwen2.5-0.5B-Instruct-4bit" "$CKPT_DIR/Qwen3-0.6B-4bit" | tee ci_logs_vk123/vk123_02_checkpoints.txt
+
+      - name: Run verify_k123_bench, 3 repeats (kernel + model) [CI_MEASURED_M1]
+        run: |
+          set -euo pipefail
+          LOG_DIR="$PWD/ci_logs_vk123"
+          CKPT_DIR="$PWD/checkpoints"
+          cd engine
+          rc_all=0
+          for run in 1 2 3; do
+            echo "=== vk123 run $run kernel ==="
+            ./verify_k123_bench --mode kernel --warmup 10 --iters 50 --label CI_MEASURED_M1 2>&1 | tee "$LOG_DIR/vk123_kernel_run${run}.txt"
+            rc=${PIPESTATUS[0]}
+            echo "vk123_kernel_run${run}_rc=$rc" | tee -a "$LOG_DIR/vk123_rc.txt"
+            [ "$rc" -ne 0 ] && rc_all=1
+            echo "=== vk123 run $run model ==="
+            ./verify_k123_bench --mode model --model "$CKPT_DIR/Qwen2.5-0.5B-Instruct-4bit" --model "$CKPT_DIR/Qwen3-0.6B-4bit" --ctx 512,2048,4096 --warmup 10 --iters 50 --label CI_MEASURED_M1 2>&1 | tee "$LOG_DIR/vk123_model_run${run}.txt"
+            rc=${PIPESTATUS[0]}
+            echo "vk123_model_run${run}_rc=$rc" | tee -a "$LOG_DIR/vk123_rc.txt"
+            [ "$rc" -ne 0 ] && rc_all=1
+          done
+          grep -h 'VK123_CHECK|' "$LOG_DIR"/vk123_*.txt > "$LOG_DIR/vk123_checks_all.txt" || true
+          cat "$LOG_DIR/vk123_checks_all.txt"
+          exit $rc_all
+
+      - name: Upload verify_k123 logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: CI_MEASURED_M1-verify-k123-${{ github.run_id }}
+          path: ci_logs_vk123/
+          if-no-files-found: warn

@@ -35,6 +35,7 @@ RUNS=5
 SKIP_MLX=0
 SKIP_PROBE=0
 SKIP_BUILD=0
+MOCK_FLAG=0
 PROBE_SECONDS=30
 PROBE_WARMUP=3
 PYTHON_BIN="${PYTHON_BIN:-python3}"
@@ -61,6 +62,12 @@ Usage: bench_bare_metal_mac.sh [options]
   --skip-mlx              Skip mlx-lm comparison (engine_host speed + probe still run)
   --skip-probe            Skip the bandwidth / wireable probe
   --skip-build            Reuse binaries already present in <out-dir>/build
+  --mock                  Mark this run as a MOCK DRY RUN (also BENCH_MOCK_MODE=1). Mock mode is
+                          also forced when the macOS host backstop fails (no
+                          /System/Library/CoreServices/SystemVersion.plist, sw_vers product name
+                          not macOS / Mac OS X, or empty hw.model). Mock runs stamp
+                          MOCK_<provenance> in EVERY file under the output dir, write
+                          "mock": true, and fail (exit 3) if any bare provenance tag remains.
   -h, --help              Show this help
 EOF
 }
@@ -85,6 +92,7 @@ while [ $# -gt 0 ]; do
     --skip-mlx)         SKIP_MLX=1; shift ;;
     --skip-probe)       SKIP_PROBE=1; shift ;;
     --skip-build)       SKIP_BUILD=1; shift ;;
+    --mock)             MOCK_FLAG=1; shift ;;
     -h|--help)          usage; exit 0 ;;
     *)                  usage >&2; die "unknown option: $1" ;;
   esac
@@ -100,6 +108,15 @@ OS_NAME="$(uname -s)"
 if [ "$OS_NAME" != "Darwin" ]; then
   die "this harness targets macOS on Apple Silicon (uname -s = $OS_NAME)"
 fi
+
+# ------------------------------------------------------------ mock detection --
+# Mock mode: explicit --mock, BENCH_MOCK_MODE=1, or the macOS host backstop below.
+# (No PATH-based uname/sysctl checks: Homebrew/Nix Macs may shadow system tools.)
+MOCK=0
+MOCK_REASONS=""
+add_reason() { MOCK=1; MOCK_REASONS="${MOCK_REASONS:+$MOCK_REASONS,}$1"; }
+[ "$MOCK_FLAG" = "1" ] && add_reason "flag"
+[ "${BENCH_MOCK_MODE:-}" = "1" ] && add_reason "env"
 
 TS="$(date +%Y%m%d_%H%M%S)"
 [ -n "$OUT_DIR" ] || OUT_DIR="./bare_metal_bench_$TS"
@@ -127,6 +144,22 @@ SW_VERSION="$(sw_vers -productVersion 2>/dev/null || true)"
 SW_BUILD="$(sw_vers -buildVersion 2>/dev/null || true)"
 MEM_GIB=""
 if is_uint "${MEM_BYTES:-x}"; then MEM_GIB="$(awk -v b="$MEM_BYTES" 'BEGIN{printf "%.2f", b/1073741824}')"; fi
+
+# macOS host backstop: a genuine macOS host has the SystemVersion plist, reports
+# sw_vers product name macOS / Mac OS X, and a non-empty hw.model. If any check
+# fails (e.g. PATH-injected mock binaries on Linux), force mock mode so that no
+# bare MEASURED_* / CI_MEASURED_* tag can be emitted.
+BACKSTOP_FAIL=""
+[ -f /System/Library/CoreServices/SystemVersion.plist ] || BACKSTOP_FAIL="no_SystemVersion.plist"
+case "$SW_PRODUCT" in
+  macOS|"Mac OS X") ;;
+  *) BACKSTOP_FAIL="${BACKSTOP_FAIL:+$BACKSTOP_FAIL,}sw_vers_productName='$SW_PRODUCT'" ;;
+esac
+[ -n "$HW_MODEL" ] || BACKSTOP_FAIL="${BACKSTOP_FAIL:+$BACKSTOP_FAIL,}empty_hw.model"
+[ -n "$BACKSTOP_FAIL" ] && add_reason "non_macos_host_backstop($BACKSTOP_FAIL)"
+MOCK_REASON="null"
+[ "$MOCK" = "1" ] && MOCK_REASON="$MOCK_REASONS"
+
 
 thermal_snapshot() { # never fails
   local t b
@@ -169,7 +202,14 @@ else
   PROVENANCE="MEASURED_${CHIP_KEY}"
   PROV_NOTE="Bare-metal ${CHIP:-unknown chip}: timings are valid for this chip only; only bare-metal base Apple M1 counts as the MEASURED_M1 baseline."
 fi
+UNDERLYING_PROVENANCE="$PROVENANCE"
+if [ "$MOCK" = "1" ]; then
+  PROVENANCE="MOCK_$PROVENANCE"
+  PROV_NOTE="MOCK DRY RUN - NOT REAL HARDWARE DATA. $(printf '%s' "$PROV_NOTE" | sed -E 's/(^|[^A-Z0-9_])((CI_)?MEASURED_)/\1MOCK_\2/g')"
+  echo "[MOCK DRY RUN] mock mode active ($MOCK_REASON): NOT real hardware data; provenance will be prefixed MOCK_ in every output file." >&2
+fi
 log "chip='$CHIP' hw.model='$HW_MODEL' hv_vmm_present='${HV_VMM:-n/a}' -> provenance=$PROVENANCE"
+log "mock=$MOCK mock_reason=$MOCK_REASON"
 
 # -------------------------------------------------------------- checkpoints --
 model_repo() {
@@ -585,6 +625,7 @@ BUILD_NOTES="$BUILD_NOTES" SHADERS_TOTAL="$SHADERS_TOTAL" SHADERS_OK="$SHADERS_O
 SHADER_WARNINGS="$SHADER_WARNINGS" PROBE_STATUS="$PROBE_STATUS" AB_STATUS="$AB_STATUS" BL_STATUS="$BL_STATUS" \
 TOKENS="$TOKENS" RUNS="$RUNS" WARMUP="$WARMUP" MLX_OK="$MLX_OK" MLX_NOTE="$MLX_NOTE" \
 THERMAL_BEFORE="$THERMAL_BEFORE" THERMAL_AFTER="$THERMAL_AFTER" REPO_ROOT="$REPO_ROOT" \
+MOCK="$MOCK" MOCK_REASON="$MOCK_REASON" \
 "$PYTHON_BIN" - <<'PYEOF' || REPORT_RC=$?
 import json, os, re, datetime
 
@@ -797,8 +838,11 @@ for row in rd(os.path.join(RAW, "models_manifest.tsv")).splitlines():
         overall_fail = True
     models.append(m)
 
+IS_MOCK = E.get("MOCK") == "1"
 report = {
     "report": "bare_metal_bench",
+    "mock": IS_MOCK,
+    "mock_reason": (E.get("MOCK_REASON") or None) if IS_MOCK else None,
     "provenance": PROV,
     "provenance_note": E["PROV_NOTE"],
     "generated_at_local": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -833,7 +877,12 @@ def code(x):
 FENCE = BT * 3
 
 S = report["system"]
-L = ["# Bare-Metal Apple Silicon Benchmark Report - %s" % code(PROV), "",
+L = []
+if IS_MOCK:
+    L += ["> **MOCK DRY RUN — NOT REAL HARDWARE DATA.** All provenance tags are prefixed with %s and must never be cited as real Apple Silicon measurements." % code("MOCK_"),
+          "",
+          "> Mock reason: %s" % code(report["mock_reason"]), ""]
+L += ["# Bare-Metal Apple Silicon Benchmark Report - %s" % code(PROV), "",
      "- Provenance: **%s** - %s" % (PROV, E["PROV_NOTE"]),
      "- Generated: %s" % report["generated_at_local"],
      "- Overall: **%s**" % report["overall"], "",
@@ -904,9 +953,99 @@ with open(os.path.join(OUT, "bare_metal_report.md"), "w") as f:
 print("report: %s overall=%s provenance=%s" % (os.path.join(OUT, "bare_metal_report.json"), report["overall"], PROV))
 PYEOF
 
+# ------------------------------------------------- mock rewrite + zero-bare gate --
+MOCK_GATE_RC=0
+if [ "$MOCK" = "1" ]; then
+  OUT_DIR="$OUT_DIR" "$PYTHON_BIN" - <<'PYEOF' || MOCK_GATE_RC=$?
+import os, re, sys
+OUT = os.environ["OUT_DIR"]
+# A bare tag is (CI_)?MEASURED_... not already prefixed by MOCK_. Token boundary on the
+# left excludes [A-Z0-9_], so MOCK_MEASURED_ and MOCK_CI_MEASURED_ are never re-prefixed.
+BARE = re.compile(rb"(?<![A-Z0-9_])((?:CI_)?MEASURED_[A-Z0-9_]+)")
+rewritten = []
+skipped_binary = []
+before = []
+for root, dirs, files in os.walk(OUT):
+    for fn in files:
+        fp = os.path.join(root, fn)
+        if os.path.islink(fp) or not os.path.isfile(fp):
+            continue
+        with open(fp, "rb") as f:
+            hits = BARE.findall(f.read())
+        if hits:
+            before.append((os.path.relpath(fp, OUT), len(hits), sorted(set(h.decode("ascii", "replace") for h in hits))))
+print("[MOCK DRY RUN] before rewrite: %d file(s) contained bare provenance tags" % len(before))
+for rel, n, tags in sorted(before):
+    print("[MOCK DRY RUN]   before %s: %d hit(s): %s" % (rel, n, ",".join(tags)))
+for root, dirs, files in os.walk(OUT):
+    for fn in files:
+        fp = os.path.join(root, fn)
+        if os.path.islink(fp) or not os.path.isfile(fp):
+            continue
+        with open(fp, "rb") as f:
+            data = f.read()
+        if b"\x00" in data:
+            # Binary (compiled executable / .air / .metallib): cannot insert bytes without
+            # breaking the file, so overwrite "MEAS" -> "MOCK" in place (same length):
+            # CI_MEASURED_X -> CI_MOCKURED_X, MEASURED_X -> MOCKURED_X. Neither matches the gate.
+            skipped_binary.append(os.path.relpath(fp, OUT))
+            new, n = BARE.subn(lambda m: m.group(1).replace(b"MEAS", b"MOCK", 1), data)
+            if n:
+                assert len(new) == len(data)
+                with open(fp, "wb") as f:
+                    f.write(new)
+                rewritten.append((os.path.relpath(fp, OUT) + " [binary, in-place MEAS->MOCK]", n))
+            continue
+        new, n = BARE.subn(rb"MOCK_\1", data)
+        if n:
+            with open(fp, "wb") as f:
+                f.write(new)
+            rewritten.append((os.path.relpath(fp, OUT), n))
+print("[MOCK DRY RUN] rewrite: %d file(s) had bare provenance tags prefixed with MOCK_" % len(rewritten))
+for rel, n in sorted(rewritten):
+    print("[MOCK DRY RUN]   rewritten %s (%d tag(s))" % (rel, n))
+
+bad = []
+scanned = 0
+for root, dirs, files in os.walk(OUT):
+    for fn in files:
+        fp = os.path.join(root, fn)
+        if os.path.islink(fp) or not os.path.isfile(fp):
+            continue
+        scanned += 1
+        with open(fp, "rb") as f:
+            data = f.read()
+        hits = BARE.findall(data)
+        if hits:
+            bad.append((os.path.relpath(fp, OUT), len(hits), sorted(set(h.decode("ascii", "replace") for h in hits))))
+gate_path = os.path.join(OUT, "mock_gate.txt")
+with open(gate_path, "w") as g:
+    g.write("MOCK zero-bare-provenance-tag gate\n")
+    g.write("files_scanned=%d\n" % scanned)
+    g.write("binary_files_scanned=%d (binaries neutralized in place as MOCKURED_)\n" % len(skipped_binary))
+    g.write("pattern=bare provenance tag regex, see tools/bench_bare_metal_mac.sh (token must not be prefixed by MOCK_)\n")
+    if bad:
+        g.write("result=FAIL\n")
+        for rel, n, tags in bad:
+            g.write("  %s: %d hit(s): %s\n" % (rel, n, ",".join(tags)))
+    else:
+        g.write("result=PASS (zero bare provenance tags in any file under OUT_DIR)\n")
+if bad:
+    print("[MOCK DRY RUN] GATE FAIL: bare provenance tags remain:", file=sys.stderr)
+    for rel, n, tags in bad:
+        print("  %s: %d hit(s): %s" % (rel, n, ",".join(tags)), file=sys.stderr)
+    sys.exit(3)
+print("[MOCK DRY RUN] GATE PASS: %d files scanned under %s, zero bare provenance tags" % (scanned, OUT))
+PYEOF
+  # Also gate the console-visible report summary lines.
+fi
+if [ "$MOCK_GATE_RC" -ne 0 ] && [ "$REPORT_RC" -eq 0 ]; then REPORT_RC="$MOCK_GATE_RC"; fi
+
 echo
 echo "==================== bare-metal benchmark summary ===================="
+if [ "$MOCK" = "1" ]; then echo "[MOCK DRY RUN] NOT REAL HARDWARE DATA (reason: $MOCK_REASON)"; fi
 echo "provenance : $PROVENANCE"
+if [ "$MOCK" = "1" ] && [ "$MOCK_GATE_RC" -ne 0 ]; then echo "[MOCK DRY RUN] GATE FAILED (rc=$MOCK_GATE_RC)"; fi
 echo "out dir    : $OUT_DIR"
 echo "report     : $OUT_DIR/bare_metal_report.md  |  $OUT_DIR/bare_metal_report.json"
 if [ -f "$OUT_DIR/bare_metal_report.md" ]; then sed -n '1,12p' "$OUT_DIR/bare_metal_report.md"; fi

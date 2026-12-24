@@ -1,0 +1,914 @@
+diff --git a/engine/q4_gemv_verify_k123.metal b/engine/q4_gemv_verify_k123.metal
+new file mode 100644
+index 0000000..e0b440d
+--- /dev/null
++++ b/engine/q4_gemv_verify_k123.metal
+@@ -0,0 +1,121 @@
++// =============================================================================
++// q4_gemv_verify_k123.metal   (BENCHMARK-ONLY prototype; added by verify_k123_bench.patch)
++// Apple7 (M1) register-reusing Q4_G64 verify GEMM for R = 1, 2, 3 activation rows.
++//
++//   y[t, M] = W_q4[M, K/64] * x[t, K]      for t = 0 .. R-1
++//
++// Each Q4G64Block of W is loaded ONCE per (output row) and applied to all R
++// activation rows, which are held in registers. Per (activation row, output row)
++// the arithmetic and lane mapping are copied verbatim from q4_g64_gemv_f16 /
++// q4_g64_gemv_bias_f16 / q4_g64_gemv_f32:
++//   dot_q  = fma(q0, x0, q1 * x1)
++//   acc    = fma(scale, dot_q, fma(bias, x0 + x1, acc))
++//   one simd_sum per (activation row, output row) in the epilogue
++// so each output row should be bitwise identical to the 1-row GEMV (checked by
++// verify_k123_bench.mm).
++//
++// Layouts: x [R, K] half, y [R, M] half or float.
++// Grid: threadgroups = (ceil(M / 16), 1, 1), threads_per_tg = (32, 4, 1)
++// TG memory: 0 bytes.
++// Registers: R * 4 accumulators + 3 * R activation values (+ pointers).
++//   R = 3 -> 12 acc + 9 x floats; still within the Apple7 per-thread budget,
++//   but occupancy must be checked from measured time (PENDING_M1).
++// =============================================================================
++
++#include <metal_stdlib>
++#include "q4_types.h"
++
++using namespace metal;
++
++constant constexpr uint VK_ROWS_PER_SG = 4u;
++constant constexpr uint VK_SG_PER_TG   = 4u;
++constant constexpr uint VK_ROWS_PER_TG = VK_ROWS_PER_SG * VK_SG_PER_TG; // 16
++constant constexpr uint VK_MAX_R       = 3u;
++
++// Host/device shared parameter block (16 bytes, matches GemvParams layout + R).
++struct VerifyK123Params {
++    uint M;                   // output rows (N_out)
++    uint K;                   // input dim (multiple of 64)
++    uint num_blocks_per_row;  // K / 64
++    uint R;                   // activation rows 1..3
++};
++
++// OUT_T is half or float; BIAS selects the optional F16 bias add.
++#define VK_DEFINE_KERNEL(NAME, OUT_T, HAS_BIAS)                                          \
++kernel void NAME(                                                                         \
++    device const Q4G64Block* W       [[buffer(0)]],                                       \
++    device const half*       x       [[buffer(1)]],                                       \
++    device       OUT_T*      y       [[buffer(2)]],                                       \
++    constant     VerifyK123Params& params [[buffer(3)]],                                  \
++    device const half*       bias    [[buffer(4)]],                                       \
++    uint3 tg_id                      [[threadgroup_position_in_grid]],                    \
++    uint  sg_id                      [[simdgroup_index_in_threadgroup]],                  \
++    uint  lane                       [[thread_index_in_simdgroup]]                        \
++) {                                                                                       \
++    const uint base_row = tg_id.x * VK_ROWS_PER_TG + sg_id * VK_ROWS_PER_SG;              \
++    if (base_row >= params.M) {                                                           \
++        return;                                                                           \
++    }                                                                                     \
++    const uint nb = params.num_blocks_per_row;                                            \
++    const uint R  = min(params.R, VK_MAX_R);                                              \
++    const uint valid_rows = min(VK_ROWS_PER_SG, params.M - base_row);                      \
++                                                                                          \
++    device const Q4G64Block* row_ptr[VK_ROWS_PER_SG];                                     \
++    _Pragma("unroll")                                                                     \
++    for (uint r = 0; r < VK_ROWS_PER_SG; ++r) {                                           \
++        const uint row_idx = base_row + min(r, valid_rows - 1u);                          \
++        row_ptr[r] = W + (ulong)row_idx * (ulong)nb;                                      \
++    }                                                                                     \
++                                                                                          \
++    float acc[VK_MAX_R][VK_ROWS_PER_SG];                                                  \
++    _Pragma("unroll")                                                                     \
++    for (uint t = 0; t < VK_MAX_R; ++t) {                                                 \
++        _Pragma("unroll")                                                                 \
++        for (uint r = 0; r < VK_ROWS_PER_SG; ++r) acc[t][r] = 0.0f;                       \
++    }                                                                                     \
++                                                                                          \
++    for (uint b = 0; b < nb; ++b) {                                                       \
++        float x0[VK_MAX_R];                                                               \
++        float x1[VK_MAX_R];                                                               \
++        float sum_x[VK_MAX_R];                                                            \
++        for (uint t = 0; t < R; ++t) {                                                    \
++            device const half2* x2 = reinterpret_cast<device const half2*>(               \
++                x + (ulong)t * (ulong)params.K);                                          \
++            const half2 xv = x2[b * A7_SIMD_WIDTH + lane];                                \
++            x0[t] = float(xv.x);                                                          \
++            x1[t] = float(xv.y);                                                          \
++            sum_x[t] = x0[t] + x1[t];                                                     \
++        }                                                                                 \
++        _Pragma("unroll")                                                                 \
++        for (uint r = 0; r < VK_ROWS_PER_SG; ++r) {                                       \
++            device const Q4G64Block& blk = row_ptr[r][b];                                 \
++            const uchar packed = blk.qs[lane];                                            \
++            const float q0 = float(packed & 0x0Fu);                                       \
++            const float q1 = float(packed >> 4u);                                         \
++            const float scale = float(blk.scale);                                         \
++            const float bias_w = float(blk.bias);                                         \
++            for (uint t = 0; t < R; ++t) {                                                \
++                const float dot_q = fma(q0, x0[t], q1 * x1[t]);                           \
++                acc[t][r] = fma(scale, dot_q, fma(bias_w, sum_x[t], acc[t][r]));          \
++            }                                                                             \
++        }                                                                                 \
++    }                                                                                     \
++                                                                                          \
++    for (uint t = 0; t < R; ++t) {                                                        \
++        _Pragma("unroll")                                                                 \
++        for (uint r = 0; r < VK_ROWS_PER_SG; ++r) {                                       \
++            const float sum = simd_sum(acc[t][r]);                                        \
++            if (lane == 0u && r < valid_rows) {                                           \
++                const float v = HAS_BIAS ? (sum + float(bias[base_row + r])) : sum;       \
++                y[(ulong)t * (ulong)params.M + base_row + r] = OUT_T(v);                  \
++            }                                                                             \
++        }                                                                                 \
++    }                                                                                     \
++}
++
++// y half, no bias (O, gate, up, down projections)
++VK_DEFINE_KERNEL(q4_gemv_verify_k123_f16, half, 0)
++// y half, + F16 bias (Qwen2 / Qwen2.5 Q, K, V projections)
++VK_DEFINE_KERNEL(q4_gemv_verify_k123_bias_f16, half, 1)
++// y float, no bias (LM head -> FP32 logits)
++VK_DEFINE_KERNEL(q4_gemv_verify_k123_f32, float, 0)
+diff --git a/engine/verify_k123_bench.mm b/engine/verify_k123_bench.mm
+new file mode 100644
+index 0000000..77af8b0
+--- /dev/null
++++ b/engine/verify_k123_bench.mm
+@@ -0,0 +1,743 @@
++// =============================================================================
++// verify_k123_bench.mm   (BENCHMARK-ONLY; added by verify_k123_bench.patch)
++//
++// Measures T_verify(1), T_verify(2), T_verify(3) on the engine's own Metal kernels:
++//   (a) kernel level: Q4_G64 projections at representative dense shapes, for
++//       R = 1, 2, 3 activation rows, comparing
++//         seq    = R sequential 1-row GEMVs (existing q4_g64_gemv_* kernels)
++//         k123   = 1 dispatch of q4_gemv_verify_k123_* (weights read once)
++//   (b) full model: one decode step of R tokens inside ONE command buffer on
++//       real checkpoints (Qwen2.5-0.5B-Instruct-4bit, Qwen3-0.6B-4bit):
++//         seq    = the existing single-token chain encoded R times (weights + KV
++//                  re-read per row; what exists today)
++//         hybrid = per-row elementwise / RoPE / attention dispatches (existing
++//                  kernels via buffer offsets) + one k123 GEMM per projection
++//                  (weights read once; KV still read once per row)
++//
++// Timing per sample: one MTLCommandBuffer, GPUStartTime/GPUEndTime (GPU ms) and
++// host steady_clock around commit..waitUntilCompleted (wall ms). Warmup, then
++// N samples; median and p90 reported. Modes are interleaved round-robin.
++//
++// Output lines (machine readable):
++//   VK123_KERNEL|...   VK123_MODEL|...   VK123_CHECK|...   VK123_RATIO|...
++// Label: timings are CI_MEASURED_M1 on the virtualized macos-15 runner and
++// MEASURED_M1 only on bare-metal Apple M1 hardware.
++//
++// Build (macOS): see Makefile target m1-verify-k123. Run from engine/.
++// =============================================================================
++
++#import <Foundation/Foundation.h>
++#import <Metal/Metal.h>
++
++#include "cpu_ref_ops.hpp"
++#include "safetensors_loader.hpp"
++#include "e2e_q4_model.hpp"
++
++#include <algorithm>
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <random>
++#include <sstream>
++#include <string>
++#include <vector>
++
++using namespace a7;
++
++namespace {
++
++struct VerifyK123Params {
++    uint32_t M;
++    uint32_t K;
++    uint32_t num_blocks_per_row;
++    uint32_t R;
++};
++
++constexpr uint32_t kMaxR = 3u;
++
++std::string read_text_file(const std::string& path) {
++    std::ifstream ifs(path);
++    if (!ifs) {
++        std::fprintf(stderr, "ERROR: Failed to open %s\n", path.c_str());
++        std::exit(1);
++    }
++    std::ostringstream oss;
++    oss << ifs.rdbuf();
++    return oss.str();
++}
++
++id<MTLLibrary> compile_library(id<MTLDevice> device, const std::string& metal_path) {
++    std::string src = read_text_file(metal_path);
++    const std::string hdr = read_text_file("q4_types.h");
++    const std::string needle = "#include \"q4_types.h\"";
++    size_t pos = src.find(needle);
++    if (pos != std::string::npos) src.replace(pos, needle.size(), hdr);
++    NSError* err = nil;
++    id<MTLLibrary> lib = [device newLibraryWithSource:[NSString stringWithUTF8String:src.c_str()]
++                                             options:[[MTLCompileOptions alloc] init]
++                                               error:&err];
++    if (!lib) {
++        std::fprintf(stderr, "ERROR: Metal compile failed for %s:\n%s\n", metal_path.c_str(),
++                     [[err localizedDescription] UTF8String]);
++        std::exit(1);
++    }
++    return lib;
++}
++
++id<MTLComputePipelineState> make_pipeline(id<MTLDevice> device, id<MTLLibrary> lib, const char* name) {
++    id<MTLFunction> fn = [lib newFunctionWithName:[NSString stringWithUTF8String:name]];
++    if (!fn) {
++        std::fprintf(stderr, "ERROR: Kernel function '%s' not found\n", name);
++        std::exit(1);
++    }
++    NSError* err = nil;
++    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
++    if (!pso) {
++        std::fprintf(stderr, "ERROR: Pipeline creation failed for '%s': %s\n", name,
++                     [[err localizedDescription] UTF8String]);
++        std::exit(1);
++    }
++    return pso;
++}
++
++double pct(std::vector<double> v, double p) {
++    if (v.empty()) return 0.0;
++    std::sort(v.begin(), v.end());
++    const double idx = p * static_cast<double>(v.size() - 1);
++    const size_t lo = static_cast<size_t>(std::floor(idx));
++    const size_t hi = static_cast<size_t>(std::ceil(idx));
++    const double f = idx - static_cast<double>(lo);
++    return v[lo] * (1.0 - f) + v[hi] * f;
++}
++
++struct Stats {
++    double gpu_med = 0, gpu_p90 = 0, wall_med = 0, wall_p90 = 0;
++    size_t n = 0;
++    bool gpu_valid = true;
++};
++
++struct Sample { double gpu_ms; double wall_ms; };
++
++// Runs encode_fn inside one command buffer per sample. inner > 1 repeats the
++// encoded work inside the same command buffer; reported times are per repeat.
++template <typename Enc>
++Stats time_cb(id<MTLCommandQueue> queue, int warmup, int iters, int inner, Enc encode_fn) {
++    std::vector<double> g, w;
++    for (int i = 0; i < warmup + iters; ++i) {
++        @autoreleasepool {
++            const auto t0 = std::chrono::steady_clock::now();
++            id<MTLCommandBuffer> cb = [queue commandBuffer];
++            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++            for (int k = 0; k < inner; ++k) encode_fn(enc);
++            [enc endEncoding];
++            [cb commit];
++            [cb waitUntilCompleted];
++            const auto t1 = std::chrono::steady_clock::now();
++            if (i < warmup) continue;
++            const double gs = cb.GPUStartTime, ge = cb.GPUEndTime;
++            g.push_back((ge > gs) ? (ge - gs) * 1000.0 / inner : -1.0);
++            w.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count() / inner);
++        }
++    }
++    Stats st;
++    st.n = g.size();
++    st.gpu_valid = !g.empty() && g[0] >= 0.0;
++    st.gpu_med = pct(g, 0.5); st.gpu_p90 = pct(g, 0.9);
++    st.wall_med = pct(w, 0.5); st.wall_p90 = pct(w, 0.9);
++    return st;
++}
++
++id<MTLBuffer> buf_bytes(id<MTLDevice> d, const void* p, size_t n) {
++    return [d newBufferWithBytes:p length:std::max<size_t>(n, 16) options:MTLResourceStorageModeShared];
++}
++id<MTLBuffer> buf_empty(id<MTLDevice> d, size_t n) {
++    const size_t m = std::max<size_t>(n, 16);
++    id<MTLBuffer> b = [d newBufferWithLength:m options:MTLResourceStorageModeShared];
++    std::memset([b contents], 0, m);
++    return b;
++}
++
++void fill_q4(std::vector<Q4G64Block>& blocks, uint32_t seed) {
++    uint32_t s = seed ? seed : 0x9E3779B9u;
++    const uint16_t sc = f32_to_f16(0.03125f);
++    const uint16_t bi = f32_to_f16(-0.25f);
++    for (auto& blk : blocks) {
++        blk.scale = sc; blk.bias = bi;
++        for (int j = 0; j < 32; ++j) {
++            s ^= s << 13u; s ^= s >> 17u; s ^= s << 5u;
++            blk.qs[j] = static_cast<uint8_t>(s & 0xFFu);
++        }
++    }
++}
++
++std::vector<uint16_t> rand_half(size_t n, uint32_t seed) {
++    std::mt19937 rng(seed);
++    std::normal_distribution<float> nd(0.0f, 1.0f);
++    std::vector<uint16_t> v(n);
++    for (auto& x : v) x = f32_to_f16(nd(rng));
++    return v;
++}
++
++// -----------------------------------------------------------------------------
++// GEMV dispatch helpers
++// -----------------------------------------------------------------------------
++enum class OutKind { F16, F16Bias, F32 };
++
++struct GemvPipes {
++    id<MTLComputePipelineState> seq_f16, seq_bias, seq_f32;
++    id<MTLComputePipelineState> k_f16, k_bias, k_f32;
++};
++
++// R sequential 1-row GEMVs using the existing engine kernels.
++void enc_seq(id<MTLComputeCommandEncoder> e, const GemvPipes& p, OutKind kind,
++             id<MTLBuffer> W, id<MTLBuffer> X, NSUInteger xoff, id<MTLBuffer> Y, NSUInteger yoff,
++             id<MTLBuffer> B, uint32_t M, uint32_t K, uint32_t R) {
++    const GemvParams gp{M, K, K / A7_Q4_GROUP_SIZE, 0u};
++    const size_t ysz = (kind == OutKind::F32) ? 4u : 2u;
++    for (uint32_t t = 0; t < R; ++t) {
++        id<MTLComputePipelineState> pso = (kind == OutKind::F32) ? p.seq_f32
++                                       : (kind == OutKind::F16Bias ? p.seq_bias : p.seq_f16);
++        [e setComputePipelineState:pso];
++        [e setBuffer:W offset:0 atIndex:0];
++        [e setBuffer:X offset:xoff + static_cast<NSUInteger>(t) * K * 2u atIndex:1];
++        [e setBuffer:Y offset:yoff + static_cast<NSUInteger>(t) * M * ysz atIndex:2];
++        [e setBytes:&gp length:sizeof(gp) atIndex:3];
++        if (kind == OutKind::F16Bias) [e setBuffer:B offset:0 atIndex:4];
++        [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
++    }
++}
++
++// One batched dispatch of the register-reusing k123 kernel.
++void enc_k123(id<MTLComputeCommandEncoder> e, const GemvPipes& p, OutKind kind,
++              id<MTLBuffer> W, id<MTLBuffer> X, NSUInteger xoff, id<MTLBuffer> Y, NSUInteger yoff,
++              id<MTLBuffer> B, uint32_t M, uint32_t K, uint32_t R) {
++    const VerifyK123Params vp{M, K, K / A7_Q4_GROUP_SIZE, R};
++    id<MTLComputePipelineState> pso = (kind == OutKind::F32) ? p.k_f32
++                                   : (kind == OutKind::F16Bias ? p.k_bias : p.k_f16);
++    [e setComputePipelineState:pso];
++    [e setBuffer:W offset:0 atIndex:0];
++    [e setBuffer:X offset:xoff atIndex:1];
++    [e setBuffer:Y offset:yoff atIndex:2];
++    [e setBytes:&vp length:sizeof(vp) atIndex:3];
++    [e setBuffer:(B != nil ? B : W) offset:0 atIndex:4];
++    [e dispatchThreadgroups:MTLSizeMake((M + 15u) / 16u, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
++}
++
++const char* kind_name(OutKind k) {
++    return k == OutKind::F32 ? "f32" : (k == OutKind::F16Bias ? "f16bias" : "f16");
++}
++
++// Bitwise compare of k123 output vs R sequential GEMVs, all R in 1..3.
++int check_kernel_parity(id<MTLDevice> dev, id<MTLCommandQueue> q, const GemvPipes& p,
++                        const std::string& shape, OutKind kind, id<MTLBuffer> W,
++                        id<MTLBuffer> X, id<MTLBuffer> B, uint32_t M, uint32_t K) {
++    const size_t ysz = (kind == OutKind::F32) ? 4u : 2u;
++    int fails = 0;
++    for (uint32_t R = 1; R <= kMaxR; ++R) {
++        const size_t n = static_cast<size_t>(R) * M * ysz;
++        id<MTLBuffer> Ya = buf_empty(dev, n);
++        id<MTLBuffer> Yb = buf_empty(dev, n);
++        @autoreleasepool {
++            id<MTLCommandBuffer> cb = [q commandBuffer];
++            id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++            enc_seq(e, p, kind, W, X, 0, Ya, 0, B, M, K, R);
++            enc_k123(e, p, kind, W, X, 0, Yb, 0, B, M, K, R);
++            [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++        }
++        const uint8_t* a = static_cast<const uint8_t*>([Ya contents]);
++        const uint8_t* b = static_cast<const uint8_t*>([Yb contents]);
++        size_t mism = 0;
++        for (size_t i = 0; i < n; i += ysz) if (std::memcmp(a + i, b + i, ysz) != 0) ++mism;
++        std::printf("VK123_CHECK|level=kernel|shape=%s|kind=%s|R=%u|outputs=%zu|bitwise_mismatch=%zu|status=%s\n",
++                    shape.c_str(), kind_name(kind), R, static_cast<size_t>(R) * M, mism,
++                    mism == 0 ? "PASS" : "FAIL");
++        if (mism) ++fails;
++    }
++    return fails;
++}
++
++struct Shape { std::string model; std::string name; uint32_t M; uint32_t K; OutKind kind; };
++
++
++// -----------------------------------------------------------------------------
++// (a) Kernel-level benchmark
++// -----------------------------------------------------------------------------
++int run_kernel_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, const GemvPipes& p,
++                     int warmup, int iters, const std::string& label) {
++    // Representative dense shapes. Synthetic Q4 weights: kernel time depends on
++    // shape and bit layout, not on weight values. Qwen3-8B shapes are included
++    // without loading the 8B checkpoint (weights ~4.3 GB packed; fits 16 GB).
++    const std::vector<Shape> shapes = {
++        {"Qwen2.5-0.5B", "q_o",      896,    896, OutKind::F16Bias},
++        {"Qwen2.5-0.5B", "kv",       128,    896, OutKind::F16Bias},
++        {"Qwen2.5-0.5B", "gate_up", 4864,    896, OutKind::F16},
++        {"Qwen2.5-0.5B", "down",     896,   4864, OutKind::F16},
++        {"Qwen2.5-0.5B", "lm_head", 151936,  896, OutKind::F32},
++        {"Qwen3-0.6B",   "q",       2048,   1024, OutKind::F16},
++        {"Qwen3-0.6B",   "kv_o",    1024,   1024, OutKind::F16},
++        {"Qwen3-0.6B",   "o",       1024,   2048, OutKind::F16},
++        {"Qwen3-0.6B",   "gate_up", 3072,   1024, OutKind::F16},
++        {"Qwen3-0.6B",   "down",    1024,   3072, OutKind::F16},
++        {"Qwen3-0.6B",   "lm_head", 151936, 1024, OutKind::F32},
++        {"Qwen3-8B",     "q_o",     4096,   4096, OutKind::F16},
++        {"Qwen3-8B",     "kv",      1024,   4096, OutKind::F16},
++        {"Qwen3-8B",     "gate_up", 12288,  4096, OutKind::F16},
++        {"Qwen3-8B",     "down",    4096,  12288, OutKind::F16},
++        {"Qwen3-8B",     "lm_head", 151936, 4096, OutKind::F32},
++    };
++    int fails = 0;
++    for (const auto& s : shapes) {
++        const std::string shape = s.model + "/" + s.name + "_" + std::to_string(s.M) + "x" + std::to_string(s.K);
++        std::vector<Q4G64Block> wq(static_cast<size_t>(s.M) * (s.K / A7_Q4_GROUP_SIZE));
++        fill_q4(wq, 1234u + s.M);
++        id<MTLBuffer> W = buf_bytes(dev, wq.data(), wq.size() * sizeof(Q4G64Block));
++        auto xh = rand_half(static_cast<size_t>(kMaxR) * s.K, 77u);
++        id<MTLBuffer> X = buf_bytes(dev, xh.data(), xh.size() * 2u);
++        auto bh = rand_half(s.M, 78u);
++        id<MTLBuffer> B = buf_bytes(dev, bh.data(), bh.size() * 2u);
++        const size_t ysz = (s.kind == OutKind::F32) ? 4u : 2u;
++        id<MTLBuffer> Ys = buf_empty(dev, static_cast<size_t>(kMaxR) * s.M * ysz);
++        id<MTLBuffer> Yk = buf_empty(dev, static_cast<size_t>(kMaxR) * s.M * ysz);
++
++        fails += check_kernel_parity(dev, q, p, shape, s.kind, W, X, B, s.M, s.K);
++
++        const double wbytes = static_cast<double>(wq.size() * sizeof(Q4G64Block));
++        // Keep each command buffer >= ~1 ms of work so CB overhead does not dominate.
++        const int inner = wbytes < 4.0e6 ? 20 : (wbytes < 40.0e6 ? 5 : 2);
++        Stats seq[kMaxR + 1], k123[kMaxR + 1];
++        // Round-robin over R and mode so thermal drift is spread evenly.
++        for (uint32_t R = 1; R <= kMaxR; ++R) {
++            seq[R] = time_cb(q, warmup, iters, inner, [&](id<MTLComputeCommandEncoder> e) {
++                enc_seq(e, p, s.kind, W, X, 0, Ys, 0, B, s.M, s.K, R);
++            });
++            k123[R] = time_cb(q, warmup, iters, inner, [&](id<MTLComputeCommandEncoder> e) {
++                enc_k123(e, p, s.kind, W, X, 0, Yk, 0, B, s.M, s.K, R);
++            });
++        }
++        for (uint32_t R = 1; R <= kMaxR; ++R) {
++            for (int mode = 0; mode < 2; ++mode) {
++                const Stats& st = mode == 0 ? seq[R] : k123[R];
++                const double base = seq[1].gpu_valid ? seq[1].gpu_med : seq[1].wall_med;
++                const double me = st.gpu_valid ? st.gpu_med : st.wall_med;
++                std::printf("VK123_KERNEL|label=%s|shape=%s|kind=%s|mode=%s|R=%u|inner=%d|n=%zu|"
++                            "gpu_ms_med=%.4f|gpu_ms_p90=%.4f|wall_ms_med=%.4f|wall_ms_p90=%.4f|"
++                            "ratio_vs_seq_R1=%.4f|weight_MB=%.3f\n",
++                            label.c_str(), shape.c_str(), kind_name(s.kind), mode == 0 ? "seq" : "k123", R,
++                            inner, st.n, st.gpu_med, st.gpu_p90, st.wall_med, st.wall_p90,
++                            base > 0 ? me / base : 0.0, wbytes / 1.0e6);
++            }
++        }
++    }
++    return fails;
++}
++
++// -----------------------------------------------------------------------------
++// (b) Full-model benchmark on real checkpoints
++// -----------------------------------------------------------------------------
++struct LayerBuf {
++    id<MTLBuffer> input_ln, post_attn_ln;
++    id<MTLBuffer> q_w, k_w, v_w, o_w, gate_w, up_w, down_w;
++    id<MTLBuffer> q_b = nil, k_b = nil, v_b = nil;
++    id<MTLBuffer> q_norm = nil, k_norm = nil;
++    id<MTLBuffer> k_cache, v_cache;
++};
++
++struct OpsPipes {
++    id<MTLComputePipelineState> rms, silu, add, rope, attn, qknorm;
++};
++
++int run_model_bench(id<MTLDevice> dev, id<MTLCommandQueue> q, const GemvPipes& gp, const OpsPipes& op,
++                    const std::string& ckpt, const std::vector<uint32_t>& ctxs,
++                    int warmup, int iters, const std::string& label) {
++    int fails = 0;
++    for (uint32_t ctx : ctxs) {
++        const uint32_t max_seq = ctx + 16u;
++        E2eQ4Model model;
++        std::string err;
++        if (!model.load(ckpt, max_seq, E2eKvFormat::FP32, err)) {
++            std::fprintf(stderr, "[ERROR] load %s failed: %s\n", ckpt.c_str(), err.c_str());
++            return fails + 1;
++        }
++        if (!model.lm_head_is_q4) {
++            std::fprintf(stderr, "[ERROR] %s: LM head is not Q4_G64\n", ckpt.c_str());
++            return fails + 1;
++        }
++        const uint32_t D = model.cfg.hidden_size, n_L = model.cfg.num_hidden_layers;
++        const uint32_t n_h = model.cfg.num_attention_heads, n_kv = model.cfg.num_key_value_heads;
++        const uint32_t hd = model.cfg.head_dim;
++        const uint32_t q_dim = n_h * hd, kv_dim = n_kv * hd;
++        const uint32_t inter = model.cfg.intermediate_size, V = model.cfg.vocab_size;
++        const float eps = static_cast<float>(model.cfg.rms_norm_eps);
++        const float theta = static_cast<float>(model.cfg.rope_theta);
++        const float attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
++        const std::string mname = ckpt.substr(ckpt.find_last_of('/') + 1);
++
++        auto mkBuf = [&](const void* ptr, size_t bytes) { return buf_bytes(dev, ptr, bytes); };
++        const size_t kv_bytes = static_cast<size_t>(n_kv) * max_seq * hd * sizeof(float);
++        std::vector<LayerBuf> L(n_L);
++        for (uint32_t l = 0; l < n_L; ++l) {
++            const E2eLayerWeights& lw = model.layers[l];
++            LayerBuf& ml = L[l];
++            ml.input_ln = mkBuf(lw.input_ln.data(), lw.input_ln.size() * 2u);
++            ml.post_attn_ln = mkBuf(lw.post_attn_ln.data(), lw.post_attn_ln.size() * 2u);
++            ml.q_w = mkBuf(lw.q_proj.blocks.data(), lw.q_proj.blocks.size() * sizeof(Q4G64Block));
++            ml.k_w = mkBuf(lw.k_proj.blocks.data(), lw.k_proj.blocks.size() * sizeof(Q4G64Block));
++            ml.v_w = mkBuf(lw.v_proj.blocks.data(), lw.v_proj.blocks.size() * sizeof(Q4G64Block));
++            ml.o_w = mkBuf(lw.o_proj.blocks.data(), lw.o_proj.blocks.size() * sizeof(Q4G64Block));
++            ml.gate_w = mkBuf(lw.gate_proj.blocks.data(), lw.gate_proj.blocks.size() * sizeof(Q4G64Block));
++            ml.up_w = mkBuf(lw.up_proj.blocks.data(), lw.up_proj.blocks.size() * sizeof(Q4G64Block));
++            ml.down_w = mkBuf(lw.down_proj.blocks.data(), lw.down_proj.blocks.size() * sizeof(Q4G64Block));
++            if (!lw.q_bias.empty()) { auto b = vec_f32_to_f16(lw.q_bias); ml.q_b = mkBuf(b.data(), b.size() * 2u); }
++            if (!lw.k_bias.empty()) { auto b = vec_f32_to_f16(lw.k_bias); ml.k_b = mkBuf(b.data(), b.size() * 2u); }
++            if (!lw.v_bias.empty()) { auto b = vec_f32_to_f16(lw.v_bias); ml.v_b = mkBuf(b.data(), b.size() * 2u); }
++            if (!lw.q_norm.empty()) ml.q_norm = mkBuf(lw.q_norm.data(), lw.q_norm.size() * 2u);
++            if (!lw.k_norm.empty()) ml.k_norm = mkBuf(lw.k_norm.data(), lw.k_norm.size() * 2u);
++            ml.k_cache = buf_empty(dev, kv_bytes);
++            ml.v_cache = buf_empty(dev, kv_bytes);
++        }
++        id<MTLBuffer> bFinalLn = mkBuf(model.final_norm.data(), model.final_norm.size() * 2u);
++        const MlxQ4Layer& lm_src = model.tied_lm_head ? model.embed_q4 : model.lm_head_q4;
++        id<MTLBuffer> bLmW = mkBuf(lm_src.blocks.data(), lm_src.blocks.size() * sizeof(Q4G64Block));
++
++        // Row-major [kMaxR, dim] activation scratch (row t at offset t * dim).
++        const uint32_t Rm = kMaxR;
++        id<MTLBuffer> bH = buf_empty(dev, Rm * D * 2u);
++        id<MTLBuffer> bNorm = buf_empty(dev, Rm * D * 2u);
++        id<MTLBuffer> bQ = buf_empty(dev, Rm * q_dim * 2u);
++        id<MTLBuffer> bK = buf_empty(dev, Rm * kv_dim * 2u);
++        id<MTLBuffer> bV = buf_empty(dev, Rm * kv_dim * 2u);
++        id<MTLBuffer> bQRot = buf_empty(dev, Rm * q_dim * 4u);
++        id<MTLBuffer> bAttn = buf_empty(dev, Rm * q_dim * 2u);
++        id<MTLBuffer> bO = buf_empty(dev, Rm * D * 2u);
++        id<MTLBuffer> bGate = buf_empty(dev, Rm * inter * 2u);
++        id<MTLBuffer> bUp = buf_empty(dev, Rm * inter * 2u);
++        id<MTLBuffer> bSilu = buf_empty(dev, Rm * inter * 2u);
++        id<MTLBuffer> bMlp = buf_empty(dev, Rm * D * 2u);
++        id<MTLBuffer> bLogSeq = buf_empty(dev, Rm * V * 4u);
++        id<MTLBuffer> bLogHyb = buf_empty(dev, Rm * V * 4u);
++
++        // Fill KV cache slots [0, ctx) with deterministic pseudo-random values so
++        // attention reads a realistic ctx-length cache without a prefill pass.
++        {
++            std::mt19937 rng(99u);
++            std::normal_distribution<float> nd(0.0f, 1.0f);
++            for (uint32_t l = 0; l < n_L; ++l) {
++                float* kc = static_cast<float*>([L[l].k_cache contents]);
++                float* vc = static_cast<float*>([L[l].v_cache contents]);
++                for (uint32_t h = 0; h < n_kv; ++h)
++                    for (uint32_t t = 0; t < ctx; ++t)
++                        for (uint32_t d = 0; d < hd; ++d) {
++                            const size_t idx = (static_cast<size_t>(h) * max_seq + t) * hd + d;
++                            kc[idx] = nd(rng); vc[idx] = nd(rng);
++                        }
++            }
++        }
++        // Input rows: embeddings of arbitrary valid token ids.
++        {
++            uint16_t* hp = static_cast<uint16_t*>([bH contents]);
++            const uint32_t toks[3] = {9707u % V, 11u, 1879u % V};
++            for (uint32_t t = 0; t < Rm; ++t) {
++                std::vector<uint16_t> h0;
++                model.embed_lookup(toks[t], h0);
++                std::memcpy(hp + static_cast<size_t>(t) * D, h0.data(), D * 2u);
++            }
++        }
++        std::vector<uint16_t> h_in(static_cast<size_t>(Rm) * D);
++        std::memcpy(h_in.data(), [bH contents], h_in.size() * 2u);
++
++        // ---- elementwise / attention encoders on row t via buffer offsets ----
++        auto eRms = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, id<MTLBuffer> res,
++                        id<MTLBuffer> w, id<MTLBuffer> out, uint32_t t, uint32_t has_res) {
++            const RmsNormParams rn{D, eps, has_res, 0u};
++            const NSUInteger off = static_cast<NSUInteger>(t) * D * 2u;
++            [e setComputePipelineState:op.rms];
++            [e setBuffer:x offset:off atIndex:0];
++            [e setBuffer:res offset:off atIndex:1];
++            [e setBuffer:w offset:0 atIndex:2];
++            [e setBuffer:out offset:off atIndex:3];
++            [e setBytes:&rn length:sizeof(rn) atIndex:4];
++            [e dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++        };
++        auto eQk = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> x, uint32_t dim, id<MTLBuffer> w,
++                       uint32_t nh, uint32_t t) {
++            const RmsNormParams rn{hd, eps, nh, 0u};
++            [e setComputePipelineState:op.qknorm];
++            [e setBuffer:x offset:static_cast<NSUInteger>(t) * dim * 2u atIndex:0];
++            [e setBuffer:w offset:0 atIndex:1];
++            [e setBytes:&rn length:sizeof(rn) atIndex:2];
++            [e dispatchThreadgroups:MTLSizeMake(nh, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++        };
++        auto eRope = [&](id<MTLComputeCommandEncoder> e, const LayerBuf& ml, uint32_t t, uint32_t pos) {
++            const RopeKvParams rp{n_h, n_kv, hd, pos, max_seq, theta, 1.0f, 0u};
++            [e setComputePipelineState:op.rope];
++            [e setBuffer:bQ offset:static_cast<NSUInteger>(t) * q_dim * 2u atIndex:0];
++            [e setBuffer:bK offset:static_cast<NSUInteger>(t) * kv_dim * 2u atIndex:1];
++            [e setBuffer:bV offset:static_cast<NSUInteger>(t) * kv_dim * 2u atIndex:2];
++            [e setBuffer:bQRot offset:static_cast<NSUInteger>(t) * q_dim * 4u atIndex:3];
++            [e setBuffer:ml.k_cache offset:0 atIndex:4];
++            [e setBuffer:ml.v_cache offset:0 atIndex:5];
++            [e setBytes:&rp length:sizeof(rp) atIndex:6];
++            [e dispatchThreadgroups:MTLSizeMake(n_h + n_kv, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
++        };
++        auto eAttn = [&](id<MTLComputeCommandEncoder> e, const LayerBuf& ml, uint32_t t, uint32_t pos) {
++            const DecodeAttnParams ap{n_h, n_kv, hd, pos + 1u, max_seq, 1u, attn_scale, 0u};
++            [e setComputePipelineState:op.attn];
++            [e setBuffer:bQRot offset:static_cast<NSUInteger>(t) * q_dim * 4u atIndex:0];
++            [e setBuffer:ml.k_cache offset:0 atIndex:1];
++            [e setBuffer:ml.v_cache offset:0 atIndex:2];
++            [e setBuffer:bAttn offset:static_cast<NSUInteger>(t) * q_dim * 2u atIndex:3];
++            [e setBytes:&ap length:sizeof(ap) atIndex:4];
++            [e dispatchThreadgroups:MTLSizeMake(n_h, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
++        };
++        auto eSilu = [&](id<MTLComputeCommandEncoder> e, uint32_t t) {
++            const SiluMulParams sp{inter, 0u, 0u, 0u};
++            const NSUInteger off = static_cast<NSUInteger>(t) * inter * 2u;
++            [e setComputePipelineState:op.silu];
++            [e setBuffer:bGate offset:off atIndex:0];
++            [e setBuffer:bUp offset:off atIndex:1];
++            [e setBuffer:bSilu offset:off atIndex:2];
++            [e setBytes:&sp length:sizeof(sp) atIndex:3];
++            [e dispatchThreadgroups:MTLSizeMake((inter + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++        };
++        auto eAdd = [&](id<MTLComputeCommandEncoder> e, uint32_t t) {
++            const SiluMulParams rp{D, 0u, 0u, 0u};
++            const NSUInteger off = static_cast<NSUInteger>(t) * D * 2u;
++            [e setComputePipelineState:op.add];
++            [e setBuffer:bH offset:off atIndex:0];
++            [e setBuffer:bMlp offset:off atIndex:1];
++            [e setBytes:&rp length:sizeof(rp) atIndex:2];
++            [e dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
++        };
++
++        // Repeated (seq) mode projection: one existing 1-row GEMV for row t only.
++        auto proj1 = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> W, id<MTLBuffer> X,
++                         uint32_t xin, id<MTLBuffer> Y, uint32_t yout, id<MTLBuffer> bias,
++                         uint32_t M, uint32_t K, uint32_t t) {
++            const OutKind kind = bias != nil ? OutKind::F16Bias : OutKind::F16;
++            enc_seq(e, gp, kind, W, X, static_cast<NSUInteger>(t) * xin * 2u,
++                    Y, static_cast<NSUInteger>(t) * yout * 2u, bias, M, K, 1);
++        };
++        // Hybrid mode projection: ONE k123 GEMM over rows [0, R). Callers invoke it only
++        // after every row 0..R-1 has finished the producer op that writes X.
++        auto projR = [&](id<MTLComputeCommandEncoder> e, id<MTLBuffer> W, id<MTLBuffer> X,
++                         id<MTLBuffer> Y, id<MTLBuffer> bias, uint32_t M, uint32_t K, uint32_t R) {
++            const OutKind kind = bias != nil ? OutKind::F16Bias : OutKind::F16;
++            enc_k123(e, gp, kind, W, X, 0, Y, 0, bias, M, K, R);
++        };
++
++        // One R-token verify step at positions ctx .. ctx+R-1, all logits computed.
++        // Repeated mode: layer by layer, for each row t in causal order the full
++        // single-token chain (identical to engine_host forward_token_gpu).
++        // Hybrid mode: strict producer-before-consumer stages. The default serial
++        // compute encoder runs dispatches in submission order, so each batched
++        // projection is submitted only after all R rows completed its producer.
++        auto encode_step = [&](id<MTLComputeCommandEncoder> e, bool hybrid, uint32_t R, id<MTLBuffer> bLog) {
++            for (uint32_t l = 0; l < n_L; ++l) {
++                const LayerBuf& ml = L[l];
++                if (!hybrid) {
++                    for (uint32_t t = 0; t < R; ++t) {
++                        eRms(e, bH, bH, ml.input_ln, bNorm, t, 0u);
++                        proj1(e, ml.q_w, bNorm, D, bQ, q_dim, ml.q_b, q_dim, D, t);
++                        proj1(e, ml.k_w, bNorm, D, bK, kv_dim, ml.k_b, kv_dim, D, t);
++                        proj1(e, ml.v_w, bNorm, D, bV, kv_dim, ml.v_b, kv_dim, D, t);
++                        if (ml.q_norm != nil) eQk(e, bQ, q_dim, ml.q_norm, n_h, t);
++                        if (ml.k_norm != nil) eQk(e, bK, kv_dim, ml.k_norm, n_kv, t);
++                        eRope(e, ml, t, ctx + t);
++                        eAttn(e, ml, t, ctx + t);   // row t sees KV slots [0, ctx + t]
++                        proj1(e, ml.o_w, bAttn, q_dim, bO, D, nil, D, q_dim, t);
++                        eRms(e, bH, bO, ml.post_attn_ln, bNorm, t, 1u);
++                        proj1(e, ml.gate_w, bNorm, D, bGate, inter, nil, inter, D, t);
++                        proj1(e, ml.up_w, bNorm, D, bUp, inter, nil, inter, D, t);
++                        eSilu(e, t);
++                        proj1(e, ml.down_w, bSilu, inter, bMlp, D, nil, D, inter, t);
++                        eAdd(e, t);
++                    }
++                    continue;
++                }
++                // Stage 1: pre-attention RMSNorm for every row (bH[t] -> bNorm[t]).
++                for (uint32_t t = 0; t < R; ++t) eRms(e, bH, bH, ml.input_ln, bNorm, t, 0u);
++                // Stage 2: batched Q, K, V over all R rows (bNorm[0..R) -> bQ, bK, bV).
++                projR(e, ml.q_w, bNorm, bQ, ml.q_b, q_dim, D, R);
++                projR(e, ml.k_w, bNorm, bK, ml.k_b, kv_dim, D, R);
++                projR(e, ml.v_w, bNorm, bV, ml.v_b, kv_dim, D, R);
++                // Stage 3: per row, causal order: QK-norm, RoPE + KV append at ctx + t,
++                // attention over slots [0, ctx + t] -> bAttn[t]. Row t-1 appended its KV
++                // before row t attends, and rows > t have not written yet.
++                for (uint32_t t = 0; t < R; ++t) {
++                    if (ml.q_norm != nil) eQk(e, bQ, q_dim, ml.q_norm, n_h, t);
++                    if (ml.k_norm != nil) eQk(e, bK, kv_dim, ml.k_norm, n_kv, t);
++                    eRope(e, ml, t, ctx + t);
++                    eAttn(e, ml, t, ctx + t);
++                }
++                // Stage 4: batched O projection (bAttn[0..R) -> bO[0..R)).
++                projR(e, ml.o_w, bAttn, bO, nil, D, q_dim, R);
++                // Stage 5: fused residual add (bH[t] += bO[t]) + post-attention RMSNorm -> bNorm[t].
++                for (uint32_t t = 0; t < R; ++t) eRms(e, bH, bO, ml.post_attn_ln, bNorm, t, 1u);
++                // Stage 6: batched gate and up (bNorm[0..R) -> bGate, bUp).
++                projR(e, ml.gate_w, bNorm, bGate, nil, inter, D, R);
++                projR(e, ml.up_w, bNorm, bUp, nil, inter, D, R);
++                // Stage 7: SiLU-mul per row.
++                for (uint32_t t = 0; t < R; ++t) eSilu(e, t);
++                // Stage 8: batched down (bSilu[0..R) -> bMlp[0..R)).
++                projR(e, ml.down_w, bSilu, bMlp, nil, D, inter, R);
++                // Stage 9: residual add per row (bH[t] += bMlp[t]).
++                for (uint32_t t = 0; t < R; ++t) eAdd(e, t);
++            }
++            // Final: final RMSNorm for every row, THEN the LM head over all R rows.
++            for (uint32_t t = 0; t < R; ++t) eRms(e, bH, bH, bFinalLn, bNorm, t, 0u);
++            if (hybrid) {
++                enc_k123(e, gp, OutKind::F32, bLmW, bNorm, 0, bLog, 0, nil, V, D, R);
++            } else {
++                for (uint32_t t = 0; t < R; ++t) {
++                    enc_seq(e, gp, OutKind::F32, bLmW, bNorm, static_cast<NSUInteger>(t) * D * 2u,
++                            bLog, static_cast<NSUInteger>(t) * V * 4u, nil, V, D, 1);
++                }
++            }
++        };
++
++        auto reset_h = [&]() { std::memcpy([bH contents], h_in.data(), h_in.size() * 2u); };
++
++        // Correctness: seq vs hybrid logits, bitwise, for R = 1, 2, 3.
++        for (uint32_t R = 1; R <= Rm; ++R) {
++            for (int mode = 0; mode < 2; ++mode) {
++                reset_h();
++                @autoreleasepool {
++                    id<MTLCommandBuffer> cb = [q commandBuffer];
++                    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
++                    encode_step(e, mode == 1, R, mode == 1 ? bLogHyb : bLogSeq);
++                    [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
++                }
++            }
++            const float* a = static_cast<const float*>([bLogSeq contents]);
++            const float* b = static_cast<const float*>([bLogHyb contents]);
++            size_t mism = 0; double max_abs = 0.0; size_t argmax_mismatch = 0;
++            for (uint32_t t = 0; t < R; ++t) {
++                uint32_t ba = 0, bb = 0;
++                for (uint32_t v = 0; v < V; ++v) {
++                    const size_t i = static_cast<size_t>(t) * V + v;
++                    if (std::memcmp(&a[i], &b[i], 4) != 0) ++mism;
++                    max_abs = std::max(max_abs, std::fabs(static_cast<double>(a[i]) - static_cast<double>(b[i])));
++                    if (a[i] > a[static_cast<size_t>(t) * V + ba]) ba = v;
++                    if (b[i] > b[static_cast<size_t>(t) * V + bb]) bb = v;
++                }
++                if (ba != bb) ++argmax_mismatch;
++            }
++            std::printf("VK123_CHECK|level=model|model=%s|ctx=%u|R=%u|logits=%zu|bitwise_mismatch=%zu|max_abs=%.3e|"
++                        "argmax_mismatch_rows=%zu|status=%s\n",
++                        mname.c_str(), ctx, R, static_cast<size_t>(R) * V, mism, max_abs, argmax_mismatch,
++                        mism == 0 ? "PASS" : "FAIL");
++            if (mism != 0) ++fails;
++        }
++
++        // Timing: interleave (mode, R) round-robin, one command buffer per sample.
++        Stats st[2][Rm + 1];
++        std::vector<double> gsamp[2][Rm + 1], wsamp[2][Rm + 1];
++        for (int i = 0; i < warmup + iters; ++i) {
++            for (int mode = 0; mode < 2; ++mode) {
++                for (uint32_t R = 1; R <= Rm; ++R) {
++                    reset_h();
++                    Stats one = time_cb(q, 0, 1, 1, [&](id<MTLComputeCommandEncoder> e) {
++                        encode_step(e, mode == 1, R, mode == 1 ? bLogHyb : bLogSeq);
++                    });
++                    if (i < warmup) continue;
++                    gsamp[mode][R].push_back(one.gpu_med);
++                    wsamp[mode][R].push_back(one.wall_med);
++                }
++            }
++        }
++        for (int mode = 0; mode < 2; ++mode) {
++            for (uint32_t R = 1; R <= Rm; ++R) {
++                Stats& s = st[mode][R];
++                s.n = gsamp[mode][R].size();
++                s.gpu_valid = s.n > 0 && gsamp[mode][R][0] >= 0.0;
++                s.gpu_med = pct(gsamp[mode][R], 0.5); s.gpu_p90 = pct(gsamp[mode][R], 0.9);
++                s.wall_med = pct(wsamp[mode][R], 0.5); s.wall_p90 = pct(wsamp[mode][R], 0.9);
++            }
++        }
++        for (int mode = 0; mode < 2; ++mode) {
++            for (uint32_t R = 1; R <= Rm; ++R) {
++                const Stats& s = st[mode][R];
++                // Baseline T_verify(1): the seq-mode R=1 step == existing single-token chain.
++                const Stats& b = st[0][1];
++                const double base = b.gpu_valid ? b.gpu_med : b.wall_med;
++                const double me = s.gpu_valid ? s.gpu_med : s.wall_med;
++                std::printf("VK123_MODEL|label=%s|model=%s|ctx=%u|kv=FP32|mode=%s|R=%u|n=%zu|"
++                            "gpu_ms_med=%.4f|gpu_ms_p90=%.4f|wall_ms_med=%.4f|wall_ms_p90=%.4f|"
++                            "r_v=%.4f|r_v_wall=%.4f\n",
++                            label.c_str(), mname.c_str(), ctx, mode == 0 ? "seq" : "hybrid", R, s.n,
++                            s.gpu_med, s.gpu_p90, s.wall_med, s.wall_p90,
++                            base > 0 ? me / base : 0.0,
++                            b.wall_med > 0 ? s.wall_med / b.wall_med : 0.0);
++            }
++        }
++    }
++    return fails;
++}
++
++} // namespace
++
++int main(int argc, const char* argv[]) {
++    @autoreleasepool {
++        std::string mode = "all";
++        std::string label = "CI_MEASURED_M1";
++        std::vector<std::string> models;
++        std::vector<uint32_t> ctxs = {512u, 2048u, 4096u};
++        int warmup = 10, iters = 50;
++        bool ctx_set = false;
++        for (int i = 1; i < argc; ++i) {
++            std::string a(argv[i]);
++            if (a == "--mode" && i + 1 < argc) mode = argv[++i];
++            else if (a == "--label" && i + 1 < argc) label = argv[++i];
++            else if (a == "--model" && i + 1 < argc) models.push_back(argv[++i]);
++            else if (a == "--ctx" && i + 1 < argc) {
++                if (!ctx_set) ctxs.clear();
++                ctx_set = true;
++                std::stringstream ss(argv[++i]); std::string it;
++                while (std::getline(ss, it, ',')) if (!it.empty()) ctxs.push_back(static_cast<uint32_t>(std::strtoul(it.c_str(), nullptr, 10)));
++            }
++            else if (a == "--iters" && i + 1 < argc) iters = std::atoi(argv[++i]);
++            else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
++            else {
++                std::fprintf(stderr, "usage: %s [--mode kernel|model|all] [--model DIR ...] [--ctx 512,4096] "
++                                     "[--iters N] [--warmup N] [--label CI_MEASURED_M1|MEASURED_M1]\n", argv[0]);
++                return 2;
++            }
++        }
++        if (models.empty()) {
++            models.push_back("../checkpoints/Qwen2.5-0.5B-Instruct-4bit");
++            models.push_back("../checkpoints/Qwen3-0.6B-4bit");
++        }
++        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
++        if (!dev) { std::fprintf(stderr, "ERROR: no Metal device\n"); return 1; }
++        id<MTLCommandQueue> q = [dev newCommandQueue];
++        id<MTLLibrary> gLib = compile_library(dev, "q4_gemv_apple7.metal");
++        id<MTLLibrary> kLib = compile_library(dev, "q4_gemv_verify_k123.metal");
++        id<MTLLibrary> oLib = compile_library(dev, "decode_ops_apple7.metal");
++        GemvPipes gp;
++        gp.seq_f16 = make_pipeline(dev, gLib, "q4_g64_gemv_f16");
++        gp.seq_bias = make_pipeline(dev, gLib, "q4_g64_gemv_bias_f16");
++        gp.seq_f32 = make_pipeline(dev, gLib, "q4_g64_gemv_f32");
++        gp.k_f16 = make_pipeline(dev, kLib, "q4_gemv_verify_k123_f16");
++        gp.k_bias = make_pipeline(dev, kLib, "q4_gemv_verify_k123_bias_f16");
++        gp.k_f32 = make_pipeline(dev, kLib, "q4_gemv_verify_k123_f32");
++        OpsPipes op;
++        op.rms = make_pipeline(dev, oLib, "rmsnorm_f16_f32");
++        op.silu = make_pipeline(dev, oLib, "silu_mul_f16");
++        op.add = make_pipeline(dev, oLib, "add_residual_f16");
++        op.rope = make_pipeline(dev, oLib, "rope_kv_append_f32");
++        op.attn = make_pipeline(dev, oLib, "decode_attn_f32");
++        op.qknorm = make_pipeline(dev, oLib, "qk_rmsnorm_f16");
++
++        std::printf("VK123_BEGIN|label=%s|device=%s|warmup=%d|iters=%d|mode=%s\n",
++                    label.c_str(), [[dev name] UTF8String], warmup, iters, mode.c_str());
++        int fails = 0;
++        if (mode == "kernel" || mode == "all") fails += run_kernel_bench(dev, q, gp, warmup, iters, label);
++        if (mode == "model" || mode == "all")
++            for (const auto& m : models) fails += run_model_bench(dev, q, gp, op, m, ctxs, warmup, iters, label);
++        std::printf("VK123_END|label=%s|check_failures=%d\n", label.c_str(), fails);
++        return fails == 0 ? 0 : 1;
++    }
++}
+diff --git a/engine/Makefile b/engine/Makefile
+--- a/engine/Makefile
++++ b/engine/Makefile
+@@ -12,7 +12,8 @@
+ HEADERS    := q4_types.h cpu_ref_ops.hpp mla_ternary_ops.hpp mxfp4_ops.hpp \
+               cycle1_guards.hpp two_stage_lm_head_ops.hpp mla_quant_latent_ops.hpp byte_ledger.hpp safetensors_loader.hpp e2e_q4_model.hpp
+ 
+-.PHONY: all test test-asan run m1 m1-ci-ab m1-bench-layer metallib check-metal check-host clean
++.PHONY: all test test-asan run m1 m1-ci-ab m1-bench-layer metallib check-metal check-host clean \
++        m1-verify-k123 verify-k123-check
+ 
+ all: test run
+ 
+@@ -80,5 +81,23 @@
+ 			-fconstant-string-class=NSConstantString engine_host.mm && echo "engine_host.mm ObjC++ static syntax check PASSED."; \
+ 	else echo "GNUstep not installed: skipping engine_host.mm syntax check"; fi
+ 
++# macOS Apple Silicon: build the BENCHMARK-ONLY 1/2/3-token verify timing harness
++# (verify_k123_bench.mm + q4_gemv_verify_k123.metal). Does not touch engine_host.
++m1-verify-k123: verify_k123_bench.mm q4_gemv_verify_k123.metal q4_gemv_apple7.metal decode_ops_apple7.metal $(HEADERS)
++	clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra \
++		-framework Metal -framework Foundation \
++		verify_k123_bench.mm -o verify_k123_bench
++
++# Linux: static syntax checks of the benchmark shader (MSL stub) and host (GNUstep stub)
++verify-k123-check: verify_k123_bench.mm q4_gemv_verify_k123.metal
++	sed -e 's/#include <metal_stdlib>//' -e 's/\[\[[^]]*\]\]//g' q4_gemv_verify_k123.metal | \
++		$(CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -Wno-sometimes-uninitialized -I. -include metal_syntax_stub.h -
++	@if [ -d /usr/include/x86_64-linux-gnu/GNUstep ]; then \
++		$(CXX) -x objective-c++ -std=c++17 -fsyntax-only -fblocks -Wall -Wextra -Werror -Wno-unused-parameter \
++			-I$(OBJC_STUB_DIR) -I/usr/include/x86_64-linux-gnu/GNUstep -I/usr/lib/gcc/x86_64-linux-gnu/14/include \
++			-fconstant-string-class=NSConstantString verify_k123_bench.mm; \
++	fi
++	@echo "verify-k123 static syntax checks PASSED."
++
+ clean:
+-	rm -f cpu_ref_test cpu_ref_test_asan model_runner engine_host *.air apple7_engine.metallib
++	rm -f cpu_ref_test cpu_ref_test_asan model_runner engine_host verify_k123_bench *.air apple7_engine.metallib

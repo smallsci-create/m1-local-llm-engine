@@ -1,0 +1,14 @@
+name: EXPERIENCE.md guard
+on:
+  push:
+  pull_request:
+jobs:
+  experience:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check EXPERIENCE.md format, append-only history, evidence and rules
+        run: python3 experience-ci/check_experience.py --baseline-ref origin/main
