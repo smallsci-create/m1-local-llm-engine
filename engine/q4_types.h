@@ -304,6 +304,63 @@ struct LmHeadTopKTileParams {
     A7_UINT32 pad0;
 };
 
+// -----------------------------------------------------------------------------
+// Batched Chunked Prefill Parameter Structs (16/32 bytes, 4-byte aligned)
+// -----------------------------------------------------------------------------
+struct Q4GemmParams {
+    A7_UINT32 M;                  // chunk/batch rows (C)
+    A7_UINT32 N;                  // output features (rows of W)
+    A7_UINT32 K;                  // input features (multiple of 64)
+    A7_UINT32 num_blocks_per_row; // K / 64
+    A7_UINT32 has_bias;           // 0 or 1 (optional half bias[N])
+    A7_UINT32 pad0;
+    A7_UINT32 pad1;
+    A7_UINT32 pad2;
+};
+
+struct PrefillEmbedParams {
+    A7_UINT32 chunk_len;          // C
+    A7_UINT32 hidden_size;        // D
+    A7_UINT32 num_blocks_per_row; // D / 64 (used for Q4 embed)
+    A7_UINT32 vocab_size;
+};
+
+struct PrefillRmsNormParams {
+    A7_UINT32 dim;
+    float     eps;
+    A7_UINT32 has_residual;       // 0 or 1 (fused in-place x += residual)
+    A7_UINT32 chunk_len;          // C
+};
+
+struct PrefillQkNormParams {
+    A7_UINT32 head_dim;
+    float     eps;
+    A7_UINT32 n_heads;
+    A7_UINT32 chunk_len;          // C
+};
+
+struct PrefillRopeKvParams {
+    A7_UINT32 n_heads;
+    A7_UINT32 n_kv_heads;
+    A7_UINT32 head_dim;
+    A7_UINT32 pos0;               // starting KV position for this chunk
+    A7_UINT32 max_seq_len;
+    A7_UINT32 chunk_len;          // C
+    float     rope_theta;
+    float     rope_scale;
+};
+
+struct PrefillAttnParams {
+    A7_UINT32 n_heads;
+    A7_UINT32 n_kv_heads;
+    A7_UINT32 head_dim;
+    A7_UINT32 pos0;               // starting KV position for this chunk
+    A7_UINT32 chunk_len;          // C
+    A7_UINT32 max_seq_len;
+    float     scale;              // 1 / sqrt(head_dim)
+    A7_UINT32 pad0;
+};
+
 #ifndef __METAL_VERSION__
 static_assert(sizeof(Q4G64Block) == 36, "Q4G64Block must be exactly 36 bytes");
 static_assert(alignof(Q4G64Block) <= 4, "Q4G64Block alignment must be <= 4");
@@ -337,6 +394,13 @@ static_assert(sizeof(LmHeadQ4Params) == 16, "LmHeadQ4Params must be 16 bytes");
 static_assert(sizeof(LmHeadTernaryParams) == 16, "LmHeadTernaryParams must be 16 bytes");
 static_assert(sizeof(LmHeadStage2Params) == 16, "LmHeadStage2Params must be 16 bytes");
 static_assert(sizeof(LmHeadTopKTileParams) == 16, "LmHeadTopKTileParams must be 16 bytes");
+static_assert(sizeof(Q4GemmParams) == 32, "Q4GemmParams must be 32 bytes");
+static_assert(alignof(Q4GemmParams) == 4, "Q4GemmParams must be 4-byte aligned");
+static_assert(sizeof(PrefillEmbedParams) == 16, "PrefillEmbedParams must be 16 bytes");
+static_assert(sizeof(PrefillRmsNormParams) == 16, "PrefillRmsNormParams must be 16 bytes");
+static_assert(sizeof(PrefillQkNormParams) == 16, "PrefillQkNormParams must be 16 bytes");
+static_assert(sizeof(PrefillRopeKvParams) == 32, "PrefillRopeKvParams must be 32 bytes");
+static_assert(sizeof(PrefillAttnParams) == 32, "PrefillAttnParams must be 32 bytes");
 #endif
 
 #endif // APPLE7_Q4_TYPES_H

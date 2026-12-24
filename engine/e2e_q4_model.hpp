@@ -165,6 +165,41 @@ inline bool resolve_e2e_prompt_ids(const std::string& prompt_ids_csv,
     return false;
 }
 
+
+// Resolve teacher-forced continuation token IDs from CSV or file.
+//   - --teacher-force-ids / --teacher-forced-ids and --teacher-force-ids-file / --teacher-forced-ids-file
+//     are mutually exclusive.
+inline bool resolve_teacher_forced_ids(const std::string& tf_csv,
+                                       const std::string& tf_file,
+                                       std::vector<uint32_t>& out,
+                                       std::string& err) {
+    out.clear();
+    const bool have_csv  = !tf_csv.empty();
+    const bool have_file = !tf_file.empty();
+    if (have_csv && have_file) {
+        err = "--teacher-forced-ids and --teacher-forced-ids-file are mutually exclusive";
+        return false;
+    }
+    if (have_csv) {
+        if (!parse_prompt_ids_text(tf_csv, out, err)) return false;
+    } else if (have_file) {
+        std::ifstream in(tf_file, std::ios::binary);
+        if (!in) {
+            err = "failed to open --teacher-forced-ids-file: " + tf_file;
+            return false;
+        }
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        if (!parse_prompt_ids_text(text, out, err)) return false;
+    } else {
+        return true;
+    }
+    if (out.empty()) {
+        err = "teacher-forced token ids are empty";
+        return false;
+    }
+    return true;
+}
+
 struct E2eLayerWeights {
     std::vector<uint16_t> input_ln;
     std::vector<uint16_t> post_attn_ln;
@@ -586,6 +621,142 @@ public:
                 const uint16_t* row = lm_f.data() + static_cast<size_t>(r) * D;
                 float acc = 0.0f;
                 for (uint32_t k = 0; k < D; ++k) acc = std::fma(f16_to_f32(row[k]), x_f[k], acc);
+                logits_out[r] = acc;
+            }
+        }
+        return true;
+    }
+
+    // Chunked batched prefill over C prompt tokens starting at pos0.
+    // Feeds directly into the exact same KV cache layout used by forward_token().
+    // Only runs final_norm + lm_head on the LAST token (t = C - 1) when compute_last_logits == true.
+    bool forward_prefill_chunk(const uint32_t* token_ids,
+                               uint32_t chunk_len,
+                               uint32_t pos0,
+                               std::vector<float>& logits_out,
+                               bool compute_last_logits) {
+        if (chunk_len == 0u || pos0 + chunk_len > max_seq_len) return false;
+        for (uint32_t t = 0; t < chunk_len; ++t) {
+            if (token_ids[t] >= cfg.vocab_size) return false;
+        }
+        if (kv_fmt == E2eKvFormat::Q8_G32) {
+            for (uint32_t t = 0; t < chunk_len; ++t) {
+                const bool need = compute_last_logits && (t + 1u == chunk_len);
+                if (!forward_token(token_ids[t], pos0 + t, logits_out, need)) return false;
+            }
+            return true;
+        }
+
+        const uint32_t C      = chunk_len;
+        const uint32_t D      = cfg.hidden_size;
+        const uint32_t n_h    = cfg.num_attention_heads;
+        const uint32_t n_kv   = cfg.num_key_value_heads;
+        const uint32_t hd     = cfg.head_dim;
+        const uint32_t q_dim  = n_h * hd;
+        const uint32_t kv_dim = n_kv * hd;
+        const uint32_t inter  = cfg.intermediate_size;
+        const float    eps    = static_cast<float>(cfg.rms_norm_eps);
+        const float    theta  = static_cast<float>(cfg.rope_theta);
+        const float    attn_scale = 1.0f / std::sqrt(static_cast<float>(hd));
+
+        std::vector<uint16_t> h(static_cast<size_t>(C) * D);
+        std::vector<uint16_t> norm_out(static_cast<size_t>(C) * D);
+        std::vector<uint16_t> q(static_cast<size_t>(C) * q_dim);
+        std::vector<uint16_t> k(static_cast<size_t>(C) * kv_dim);
+        std::vector<uint16_t> v(static_cast<size_t>(C) * kv_dim);
+        std::vector<float>    q_rot(static_cast<size_t>(C) * q_dim);
+        std::vector<uint16_t> attn_ctx(static_cast<size_t>(C) * q_dim);
+        std::vector<uint16_t> o_out(static_cast<size_t>(C) * D);
+        std::vector<uint16_t> gate(static_cast<size_t>(C) * inter);
+        std::vector<uint16_t> up(static_cast<size_t>(C) * inter);
+        std::vector<uint16_t> silu_out(static_cast<size_t>(C) * inter);
+        std::vector<uint16_t> mlp_out(static_cast<size_t>(C) * D);
+
+        {
+            std::vector<uint16_t> row_tmp(D);
+            for (uint32_t t = 0; t < C; ++t) {
+                embed_lookup(token_ids[t], row_tmp);
+                std::copy(row_tmp.begin(), row_tmp.end(), h.data() + static_cast<size_t>(t) * D);
+            }
+        }
+
+        auto run_gemm = [&](const MlxQ4Layer& w, const uint16_t* x_in, uint16_t* y_out,
+                            const std::vector<float>& bias_f32) {
+            const Q4GemmParams gp{C, w.N, w.K, w.K / A7_Q4_GROUP_SIZE,
+                                  bias_f32.empty() ? 0u : 1u, 0u, 0u, 0u};
+            sim_q4_g64_gemm_f16(w.blocks.data(), x_in, y_out, gp,
+                                nullptr, bias_f32.empty() ? nullptr : bias_f32.data());
+        };
+        const std::vector<float> empty_bias;
+
+        for (uint32_t l = 0; l < cfg.num_hidden_layers; ++l) {
+            const E2eLayerWeights& lw = layers[l];
+            E2eKvLayerCache& kv = kv_caches[l];
+
+            const PrefillRmsNormParams rn_in{D, eps, 0u, C};
+            sim_rmsnorm_batch_f16_f32(h.data(), nullptr, lw.input_ln.data(), norm_out.data(), rn_in);
+
+            run_gemm(lw.q_proj, norm_out.data(), q.data(), lw.q_bias);
+            run_gemm(lw.k_proj, norm_out.data(), k.data(), lw.k_bias);
+            run_gemm(lw.v_proj, norm_out.data(), v.data(), lw.v_bias);
+
+            if (!lw.q_norm.empty()) {
+                const PrefillQkNormParams qkn{hd, eps, n_h, C};
+                sim_qk_norm_batch_f16(q.data(), lw.q_norm.data(), qkn);
+            }
+            if (!lw.k_norm.empty()) {
+                const PrefillQkNormParams qkn{hd, eps, n_kv, C};
+                sim_qk_norm_batch_f16(k.data(), lw.k_norm.data(), qkn);
+            }
+
+            const PrefillRopeKvParams rp{n_h, n_kv, hd, pos0, max_seq_len, C, theta, 1.0f};
+            const PrefillAttnParams   ap{n_h, n_kv, hd, pos0, C, max_seq_len, attn_scale, 0u};
+            if (kv_fmt == E2eKvFormat::FP16) {
+                sim_rope_kv_append_batch_f16(q.data(), k.data(), v.data(),
+                                             q_rot.data(), kv.k_f16.data(), kv.v_f16.data(), rp);
+                sim_prefill_causal_attn_f16(q_rot.data(), kv.k_f16.data(), kv.v_f16.data(),
+                                            attn_ctx.data(), ap);
+            } else {
+                sim_rope_kv_append_batch_f32(q.data(), k.data(), v.data(),
+                                             q_rot.data(), kv.k_f32.data(), kv.v_f32.data(), rp);
+                sim_prefill_causal_attn_f32(q_rot.data(), kv.k_f32.data(), kv.v_f32.data(),
+                                            attn_ctx.data(), ap);
+            }
+
+            run_gemm(lw.o_proj, attn_ctx.data(), o_out.data(), empty_bias);
+
+            const PrefillRmsNormParams rn_post{D, eps, 1u, C};
+            sim_rmsnorm_batch_f16_f32(h.data(), o_out.data(), lw.post_attn_ln.data(), norm_out.data(), rn_post);
+
+            run_gemm(lw.gate_proj, norm_out.data(), gate.data(), empty_bias);
+            run_gemm(lw.up_proj,   norm_out.data(), up.data(),   empty_bias);
+            sim_swiglu_batch_f16(gate.data(), up.data(), silu_out.data(), C * inter);
+            run_gemm(lw.down_proj, silu_out.data(), mlp_out.data(), empty_bias);
+
+            sim_residual_add_batch_f16(h.data(), mlp_out.data(), C * D);
+        }
+
+        if (!compute_last_logits) {
+            return true;
+        }
+
+        std::vector<uint16_t> last_norm(D);
+        const RmsNormParams rn_fin{D, eps, 0u, 0u};
+        sim_rmsnorm_f16_f32(h.data() + static_cast<size_t>(C - 1u) * D, nullptr,
+                            final_norm.data(), last_norm.data(), rn_fin);
+
+        logits_out.resize(cfg.vocab_size);
+        const MlxQ4Layer* lm_q4 = tied_lm_head ? &embed_q4 : &lm_head_q4;
+        if (lm_head_is_q4) {
+            q4_g64_gemv_f16_bias(*lm_q4, last_norm.data(), nullptr, nullptr, logits_out.data());
+        } else {
+            const std::vector<uint16_t>& lm_f = tied_lm_head ? embed_f16 : lm_head_f16;
+            std::vector<float> x_f(D);
+            for (uint32_t j = 0; j < D; ++j) x_f[j] = f16_to_f32(last_norm[j]);
+            for (uint32_t r = 0; r < cfg.vocab_size; ++r) {
+                const uint16_t* row = lm_f.data() + static_cast<size_t>(r) * D;
+                float acc = 0.0f;
+                for (uint32_t j = 0; j < D; ++j) acc = std::fma(f16_to_f32(row[j]), x_f[j], acc);
                 logits_out[r] = acc;
             }
         }

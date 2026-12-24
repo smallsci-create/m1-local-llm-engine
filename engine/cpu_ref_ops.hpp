@@ -972,6 +972,347 @@ inline ErrorStats compute_error(const float* a, const float* b, size_t n) {
     return st;
 }
 
+
+// -----------------------------------------------------------------------------
+// Batched Chunked Prefill CLI Helpers & Kernel-Faithful CPU Reference Ops
+// -----------------------------------------------------------------------------
+enum class PrefillMode {
+    BATCHED_CHUNKED,
+    SEQUENTIAL_TOKEN_BY_TOKEN
+};
+
+inline const char* prefill_mode_name(PrefillMode m) {
+    return (m == PrefillMode::BATCHED_CHUNKED) ? "batched_chunked" : "sequential_token_by_token";
+}
+
+inline bool parse_prefill_mode_arg(const std::string& s, PrefillMode& out) {
+    if (s == "batched" || s == "batched_chunked" || s == "chunked") {
+        out = PrefillMode::BATCHED_CHUNKED;
+        return true;
+    }
+    if (s == "sequential" || s == "sequential_token_by_token" || s == "seq") {
+        out = PrefillMode::SEQUENTIAL_TOKEN_BY_TOKEN;
+        return true;
+    }
+    return false;
+}
+
+inline bool parse_prefill_chunk_arg(const std::string& s, uint32_t& out) {
+    if (s.empty()) return false;
+    char* endp = nullptr;
+    const long v = std::strtol(s.c_str(), &endp, 10);
+    if (!endp || *endp != '\0' || v < 1 || v > 4096) {
+        return false;
+    }
+    out = static_cast<uint32_t>(v);
+    return true;
+}
+
+// Kernel-faithful CPU reference for q4_g64_gemm_f32:
+//   Y_f32[M, N] = X_f16[M, K] @ dequant(W[N, K/64])^T (+ bias_f16[N])
+// Dequantizes each Q4G64Block ONCE across all M tokens in the chunk.
+inline void sim_q4_g64_gemm_f32(
+    const Q4G64Block* W,
+    const uint16_t* X_f16,
+    float* Y_f32,
+    const Q4GemmParams& p,
+    const uint16_t* bias_f16 = nullptr
+) {
+    const uint32_t M  = p.M;
+    const uint32_t N  = p.N;
+    const uint32_t K  = p.K;
+    const uint32_t nb = p.num_blocks_per_row;
+
+    std::vector<float> X_f32(static_cast<size_t>(M) * K);
+    for (size_t i = 0; i < X_f32.size(); ++i) {
+        X_f32[i] = f16_to_f32(X_f16[i]);
+    }
+
+    float w_blk[A7_Q4_GROUP_SIZE];
+    std::vector<float> acc(M);
+    for (uint32_t n = 0; n < N; ++n) {
+        const float b_val = (p.has_bias != 0u && bias_f16 != nullptr) ? f16_to_f32(bias_f16[n]) : 0.0f;
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        const Q4G64Block* w_row = W + static_cast<size_t>(n) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const Q4G64Block& blk = w_row[b];
+            const float sc = f16_to_f32(blk.scale);
+            const float bs = f16_to_f32(blk.bias);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const uint8_t packed = blk.qs[j];
+                w_blk[2u * j]      = std::fma(static_cast<float>(packed & 0x0Fu), sc, bs);
+                w_blk[2u * j + 1u] = std::fma(static_cast<float>(packed >> 4u),   sc, bs);
+            }
+            const size_t k_base = static_cast<size_t>(b) * A7_Q4_GROUP_SIZE;
+            for (uint32_t m = 0; m < M; ++m) {
+                const float* xm = X_f32.data() + static_cast<size_t>(m) * K + k_base;
+                float a = acc[m];
+                for (uint32_t k = 0; k < A7_Q4_GROUP_SIZE; ++k) {
+                    a = std::fma(xm[k], w_blk[k], a);
+                }
+                acc[m] = a;
+            }
+        }
+        for (uint32_t m = 0; m < M; ++m) {
+            Y_f32[static_cast<size_t>(m) * N + n] = acc[m] + b_val;
+        }
+    }
+}
+
+// Kernel-faithful CPU reference for q4_g64_gemm_f16 (with optional f16 or f32 bias)
+inline void sim_q4_g64_gemm_f16(
+    const Q4G64Block* W,
+    const uint16_t* X_f16,
+    uint16_t* Y_f16,
+    const Q4GemmParams& p,
+    const uint16_t* bias_f16 = nullptr,
+    const float* bias_f32 = nullptr
+) {
+    const uint32_t M  = p.M;
+    const uint32_t N  = p.N;
+    const uint32_t K  = p.K;
+    const uint32_t nb = p.num_blocks_per_row;
+
+    std::vector<float> X_f32(static_cast<size_t>(M) * K);
+    for (size_t i = 0; i < X_f32.size(); ++i) {
+        X_f32[i] = f16_to_f32(X_f16[i]);
+    }
+
+    float w_blk[A7_Q4_GROUP_SIZE];
+    std::vector<float> acc(M);
+    for (uint32_t n = 0; n < N; ++n) {
+        float b_val = 0.0f;
+        if (p.has_bias != 0u) {
+            if (bias_f32 != nullptr)      b_val = bias_f32[n];
+            else if (bias_f16 != nullptr) b_val = f16_to_f32(bias_f16[n]);
+        }
+        std::fill(acc.begin(), acc.end(), 0.0f);
+        const Q4G64Block* w_row = W + static_cast<size_t>(n) * nb;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const Q4G64Block& blk = w_row[b];
+            const float sc = f16_to_f32(blk.scale);
+            const float bs = f16_to_f32(blk.bias);
+            for (uint32_t j = 0; j < 32u; ++j) {
+                const uint8_t packed = blk.qs[j];
+                w_blk[2u * j]      = std::fma(static_cast<float>(packed & 0x0Fu), sc, bs);
+                w_blk[2u * j + 1u] = std::fma(static_cast<float>(packed >> 4u),   sc, bs);
+            }
+            const size_t k_base = static_cast<size_t>(b) * A7_Q4_GROUP_SIZE;
+            for (uint32_t m = 0; m < M; ++m) {
+                const float* xm = X_f32.data() + static_cast<size_t>(m) * K + k_base;
+                float a = acc[m];
+                for (uint32_t k = 0; k < A7_Q4_GROUP_SIZE; ++k) {
+                    a = std::fma(xm[k], w_blk[k], a);
+                }
+                acc[m] = a;
+            }
+        }
+        for (uint32_t m = 0; m < M; ++m) {
+            Y_f16[static_cast<size_t>(m) * N + n] = f32_to_f16(acc[m] + b_val);
+        }
+    }
+}
+
+inline void sim_rmsnorm_batch_f16_f32(
+    uint16_t* x, const uint16_t* residual, const uint16_t* weight,
+    uint16_t* out, const PrefillRmsNormParams& p
+) {
+    const RmsNormParams single{p.dim, p.eps, p.has_residual, 0u};
+    for (uint32_t t = 0; t < p.chunk_len; ++t) {
+        const size_t off = static_cast<size_t>(t) * p.dim;
+        sim_rmsnorm_f16_f32(x + off, (residual != nullptr) ? (residual + off) : nullptr,
+                            weight, out + off, single);
+    }
+}
+
+inline void sim_qk_norm_batch_f16(
+    uint16_t* x, const uint16_t* weight, const PrefillQkNormParams& p
+) {
+    const RmsNormParams single{p.head_dim, p.eps, 0u, 0u};
+    for (uint32_t t = 0; t < p.chunk_len; ++t) {
+        for (uint32_t h = 0; h < p.n_heads; ++h) {
+            const size_t off = (static_cast<size_t>(t) * p.n_heads + h) * p.head_dim;
+            sim_rmsnorm_f16_f32(x + off, nullptr, weight, x + off, single);
+        }
+    }
+}
+
+inline void sim_rope_kv_append_batch_f32(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    float* q_rot_f32, float* k_cache_f32, float* v_cache_f32,
+    const PrefillRopeKvParams& p
+) {
+    const size_t q_stride  = static_cast<size_t>(p.n_heads) * p.head_dim;
+    const size_t kv_stride = static_cast<size_t>(p.n_kv_heads) * p.head_dim;
+    for (uint32_t t = 0; t < p.chunk_len; ++t) {
+        const RopeKvParams rp{p.n_heads, p.n_kv_heads, p.head_dim, p.pos0 + t,
+                              p.max_seq_len, p.rope_theta, p.rope_scale, 0u};
+        sim_rope_kv_append_f32(q_in + t * q_stride, k_in + t * kv_stride, v_in + t * kv_stride,
+                               q_rot_f32 + t * q_stride, k_cache_f32, v_cache_f32, rp);
+    }
+}
+
+inline void sim_rope_kv_append_batch_f16(
+    const uint16_t* q_in, const uint16_t* k_in, const uint16_t* v_in,
+    float* q_rot_f32, uint16_t* k_cache_f16, uint16_t* v_cache_f16,
+    const PrefillRopeKvParams& p
+) {
+    const size_t q_stride  = static_cast<size_t>(p.n_heads) * p.head_dim;
+    const size_t kv_stride = static_cast<size_t>(p.n_kv_heads) * p.head_dim;
+    for (uint32_t t = 0; t < p.chunk_len; ++t) {
+        const RopeKvParams rp{p.n_heads, p.n_kv_heads, p.head_dim, p.pos0 + t,
+                              p.max_seq_len, p.rope_theta, p.rope_scale, 0u};
+        sim_rope_kv_append_f16(q_in + t * q_stride, k_in + t * kv_stride, v_in + t * kv_stride,
+                               q_rot_f32 + t * q_stride, k_cache_f16, v_cache_f16, rp);
+    }
+}
+
+// Kernel-faithful CPU reference for prefill_causal_attn_f32 (4-SG striped online softmax)
+inline void sim_prefill_causal_attn_f32(
+    const float* q_rot_f32, const float* k_cache_f32, const float* v_cache_f32,
+    uint16_t* out_f16, const PrefillAttnParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    std::vector<float> q_scaled(hd);
+    std::vector<float> sg_acc(4u * hd);
+
+    for (uint32_t t = 0; t < p.chunk_len; ++t) {
+        const uint32_t causal_len = p.pos0 + t + 1u;
+        for (uint32_t h = 0; h < p.n_heads; ++h) {
+            const uint32_t kv_h = h / gqa_ratio;
+            const size_t q_slot = static_cast<size_t>(t) * p.n_heads + h;
+            const float* qh = q_rot_f32 + q_slot * hd;
+            for (uint32_t d = 0; d < hd; ++d) q_scaled[d] = qh[d] * p.scale;
+
+            const size_t kv_head_base = static_cast<size_t>(kv_h) * p.max_seq_len * hd;
+            float sg_m[4] = {
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity()
+            };
+            float sg_l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::fill(sg_acc.begin(), sg_acc.end(), 0.0f);
+
+            for (uint32_t sg = 0; sg < 4u; ++sg) {
+                for (uint32_t pos = sg; pos < causal_len; pos += 4u) {
+                    const float* kt = k_cache_f32 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    const float* vt = v_cache_f32 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dot = std::fma(q_scaled[d], kt[d], dot);
+                    const float new_m = std::max(sg_m[sg], dot);
+                    const float alpha = std::isinf(sg_m[sg]) ? 0.0f : std::exp(sg_m[sg] - new_m);
+                    const float pr = std::exp(dot - new_m);
+                    sg_l[sg] = std::fma(sg_l[sg], alpha, pr);
+                    sg_m[sg] = new_m;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        float& a = sg_acc[sg * hd + d];
+                        a = std::fma(pr, vt[d], a * alpha);
+                    }
+                }
+            }
+
+            float m_all = std::max(std::max(sg_m[0], sg_m[1]), std::max(sg_m[2], sg_m[3]));
+            float w[4], l_all = 0.0f;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                w[s] = (sg_l[s] > 0.0f) ? std::exp(sg_m[s] - m_all) : 0.0f;
+                l_all += sg_l[s] * w[s];
+            }
+            const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+            uint16_t* oh = out_f16 + q_slot * hd;
+            for (uint32_t d = 0; d < hd; ++d) {
+                const float merged =
+                    w[0] * sg_acc[0u * hd + d] +
+                    w[1] * sg_acc[1u * hd + d] +
+                    w[2] * sg_acc[2u * hd + d] +
+                    w[3] * sg_acc[3u * hd + d];
+                oh[d] = f32_to_f16(merged * inv_l);
+            }
+        }
+    }
+}
+
+// Kernel-faithful CPU reference for prefill_causal_attn_f16 (4-SG striped online softmax)
+inline void sim_prefill_causal_attn_f16(
+    const float* q_rot_f32, const uint16_t* k_cache_f16, const uint16_t* v_cache_f16,
+    uint16_t* out_f16, const PrefillAttnParams& p
+) {
+    const uint32_t hd = p.head_dim;
+    const uint32_t gqa_ratio = p.n_heads / p.n_kv_heads;
+    std::vector<float> q_scaled(hd);
+    std::vector<float> sg_acc(4u * hd);
+
+    for (uint32_t t = 0; t < p.chunk_len; ++t) {
+        const uint32_t causal_len = p.pos0 + t + 1u;
+        for (uint32_t h = 0; h < p.n_heads; ++h) {
+            const uint32_t kv_h = h / gqa_ratio;
+            const size_t q_slot = static_cast<size_t>(t) * p.n_heads + h;
+            const float* qh = q_rot_f32 + q_slot * hd;
+            for (uint32_t d = 0; d < hd; ++d) q_scaled[d] = qh[d] * p.scale;
+
+            const size_t kv_head_base = static_cast<size_t>(kv_h) * p.max_seq_len * hd;
+            float sg_m[4] = {
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity(),
+                -std::numeric_limits<float>::infinity()
+            };
+            float sg_l[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            std::fill(sg_acc.begin(), sg_acc.end(), 0.0f);
+
+            for (uint32_t sg = 0; sg < 4u; ++sg) {
+                for (uint32_t pos = sg; pos < causal_len; pos += 4u) {
+                    const uint16_t* kt = k_cache_f16 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    const uint16_t* vt = v_cache_f16 + kv_head_base + static_cast<size_t>(pos) * hd;
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) dot = std::fma(q_scaled[d], f16_to_f32(kt[d]), dot);
+                    const float new_m = std::max(sg_m[sg], dot);
+                    const float alpha = std::isinf(sg_m[sg]) ? 0.0f : std::exp(sg_m[sg] - new_m);
+                    const float pr = std::exp(dot - new_m);
+                    sg_l[sg] = std::fma(sg_l[sg], alpha, pr);
+                    sg_m[sg] = new_m;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        float& a = sg_acc[sg * hd + d];
+                        a = std::fma(pr, f16_to_f32(vt[d]), a * alpha);
+                    }
+                }
+            }
+
+            float m_all = std::max(std::max(sg_m[0], sg_m[1]), std::max(sg_m[2], sg_m[3]));
+            float w[4], l_all = 0.0f;
+            for (uint32_t s = 0; s < 4u; ++s) {
+                w[s] = (sg_l[s] > 0.0f) ? std::exp(sg_m[s] - m_all) : 0.0f;
+                l_all += sg_l[s] * w[s];
+            }
+            const float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+            uint16_t* oh = out_f16 + q_slot * hd;
+            for (uint32_t d = 0; d < hd; ++d) {
+                const float merged =
+                    w[0] * sg_acc[0u * hd + d] +
+                    w[1] * sg_acc[1u * hd + d] +
+                    w[2] * sg_acc[2u * hd + d] +
+                    w[3] * sg_acc[3u * hd + d];
+                oh[d] = f32_to_f16(merged * inv_l);
+            }
+        }
+    }
+}
+
+inline void sim_swiglu_batch_f16(
+    const uint16_t* gate, const uint16_t* up, uint16_t* out, uint32_t n
+) {
+    sim_silu_mul_f16(gate, up, out, n);
+}
+
+inline void sim_residual_add_batch_f16(
+    uint16_t* x, const uint16_t* addend, uint32_t n
+) {
+    for (uint32_t i = 0; i < n; ++i) {
+        x[i] = f32_to_f16(f16_to_f32(x[i]) + f16_to_f32(addend[i]));
+    }
+}
+
 } // namespace a7
 
 #include "mla_ternary_ops.hpp"

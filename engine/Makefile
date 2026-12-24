@@ -7,7 +7,7 @@ CXXFLAGS := -std=c++17 -O2 -Wall -Wextra -Werror
 
 METAL_SRCS := q4_gemv_apple7.metal decode_ops_apple7.metal mla_absorbed_apple7.metal \
               ternary_gemv_apple7.metal mxfp4_gemv_apple7.metal \
-              two_stage_lm_head_apple7.metal mla_quant_latent_apple7.metal
+              two_stage_lm_head_apple7.metal mla_quant_latent_apple7.metal prefill_ops_apple7.metal
 
 HEADERS    := q4_types.h cpu_ref_ops.hpp mla_ternary_ops.hpp mxfp4_ops.hpp \
               cycle1_guards.hpp two_stage_lm_head_ops.hpp mla_quant_latent_ops.hpp byte_ledger.hpp safetensors_loader.hpp e2e_q4_model.hpp
@@ -58,11 +58,12 @@ metallib: $(METAL_SRCS) q4_types.h
 	xcrun -sdk macosx metal -std=metal3.0 -O2 -c mxfp4_gemv_apple7.metal        -o mxfp4_gemv_apple7.air
 	xcrun -sdk macosx metal -std=metal3.0 -O2 -c two_stage_lm_head_apple7.metal -o two_stage_lm_head_apple7.air
 	xcrun -sdk macosx metal -std=metal3.0 -O2 -c mla_quant_latent_apple7.metal  -o mla_quant_latent_apple7.air
+	xcrun -sdk macosx metal -std=metal3.0 -O2 -c prefill_ops_apple7.metal        -o prefill_ops_apple7.air
 	xcrun -sdk macosx metallib q4_gemv_apple7.air decode_ops_apple7.air mla_absorbed_apple7.air \
-		ternary_gemv_apple7.air mxfp4_gemv_apple7.air two_stage_lm_head_apple7.air mla_quant_latent_apple7.air \
+		ternary_gemv_apple7.air mxfp4_gemv_apple7.air two_stage_lm_head_apple7.air mla_quant_latent_apple7.air prefill_ops_apple7.air \
 		-o apple7_engine.metallib
 
-# Linux static syntax & type check on ALL 7 MSL kernels against minimal Metal stubs
+# Linux static syntax & type check on ALL 8 MSL kernels against minimal Metal stubs
 OBJC_STUB_DIR ?= /workspace/mke4_objc_stub
 check-metal: $(METAL_SRCS) q4_types.h metal_syntax_stub.h
 	@for f in $(METAL_SRCS); do \
@@ -70,7 +71,7 @@ check-metal: $(METAL_SRCS) q4_types.h metal_syntax_stub.h
 		sed -e 's/#include <metal_stdlib>//' -e 's/\[\[[^]]*\]\]//g' "$$f" | \
 		$(CXX) -x c++ -std=c++17 -fsyntax-only -Wall -Wextra -Werror -Wno-sometimes-uninitialized -I. -include metal_syntax_stub.h - || exit 1; \
 	done
-	@echo "MSL static syntax checks PASSED (all 7 shaders)."
+	@echo "MSL static syntax checks PASSED (all 8 shaders)."
 
 # Linux: Objective-C++ syntax check of engine_host.mm against GNUstep Foundation + Metal API stub
 check-host: engine_host.mm $(HEADERS)

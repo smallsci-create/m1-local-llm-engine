@@ -1703,6 +1703,226 @@ static void test_prompt_ids_hash_and_resolution() {
            known_ok && mismatch_rejected && match_ok && synth_ok && both_rejected && bad_char_rejected, buf);
 }
 
+
+static void fill_random(std::vector<float>& v, std::mt19937& rng, float scale) {
+    std::uniform_real_distribution<float> dist(-scale, scale);
+    for (float& x : v) x = dist(rng);
+}
+
+static void test_batched_prefill_q4_gemm(std::mt19937& rng) {
+    const uint32_t N = 96u, K = 256u, nb = K / A7_Q4_GROUP_SIZE;
+    std::vector<float> W_f(N * K), bias_f(N);
+    fill_random(W_f, rng, 0.5f);
+    fill_random(bias_f, rng, 0.3f);
+    std::vector<Q4G64Block> W_q(N * nb);
+    for (uint32_t r = 0; r < N; ++r) {
+        quantize_q4_g64(W_f.data() + static_cast<size_t>(r) * K, K, W_q.data() + static_cast<size_t>(r) * nb);
+    }
+    const std::vector<uint16_t> bias_h = vec_f32_to_f16(bias_f);
+
+    const uint32_t C_list[] = {1u, 7u, 32u, 64u, 65u};
+    double worst_nobias_abs = 0.0, worst_bias_abs = 0.0, worst_f16_rel = 0.0;
+    for (uint32_t C : C_list) {
+        std::vector<float> X_f(static_cast<size_t>(C) * K);
+        fill_random(X_f, rng, 0.8f);
+        const std::vector<uint16_t> X_h = vec_f32_to_f16(X_f);
+
+        // Reference: token-by-token GEMV (FP32 accumulation)
+        std::vector<float> ref_nobias(static_cast<size_t>(C) * N, 0.0f);
+        std::vector<float> ref_bias(static_cast<size_t>(C) * N, 0.0f);
+        for (uint32_t t = 0; t < C; ++t) {
+            const uint16_t* xt = X_h.data() + static_cast<size_t>(t) * K;
+            for (uint32_t n = 0; n < N; ++n) {
+                const Q4G64Block* w_row = W_q.data() + static_cast<size_t>(n) * nb;
+                float acc = 0.0f;
+                for (uint32_t b = 0; b < nb; ++b) {
+                    const float sc = f16_to_f32(w_row[b].scale);
+                    const float bs = f16_to_f32(w_row[b].bias);
+                    for (uint32_t j = 0; j < 32u; ++j) {
+                        const uint8_t pk = w_row[b].qs[j];
+                        const float w0 = std::fma(static_cast<float>(pk & 0x0Fu), sc, bs);
+                        const float w1 = std::fma(static_cast<float>(pk >> 4u),   sc, bs);
+                        acc = std::fma(f16_to_f32(xt[b * 64u + 2u * j]),      w0, acc);
+                        acc = std::fma(f16_to_f32(xt[b * 64u + 2u * j + 1u]), w1, acc);
+                    }
+                }
+                ref_nobias[static_cast<size_t>(t) * N + n] = acc;
+                ref_bias[static_cast<size_t>(t) * N + n]   = acc + f16_to_f32(bias_h[n]);
+            }
+        }
+
+        std::vector<float> gemm_nobias(static_cast<size_t>(C) * N, 0.0f);
+        std::vector<float> gemm_bias(static_cast<size_t>(C) * N, 0.0f);
+        std::vector<uint16_t> gemm_f16(static_cast<size_t>(C) * N, 0u);
+        const Q4GemmParams gp0{C, N, K, nb, 0u, 0u, 0u, 0u};
+        const Q4GemmParams gp1{C, N, K, nb, 1u, 0u, 0u, 0u};
+        sim_q4_g64_gemm_f32(W_q.data(), X_h.data(), gemm_nobias.data(), gp0, nullptr);
+        sim_q4_g64_gemm_f32(W_q.data(), X_h.data(), gemm_bias.data(),   gp1, bias_h.data());
+        sim_q4_g64_gemm_f16(W_q.data(), X_h.data(), gemm_f16.data(),    gp1, bias_h.data(), nullptr);
+
+        auto e0 = compute_error(gemm_nobias.data(), ref_nobias.data(), static_cast<size_t>(C) * N);
+        auto e1 = compute_error(gemm_bias.data(),   ref_bias.data(),   static_cast<size_t>(C) * N);
+        auto e2 = compute_error(vec_f16_to_f32(gemm_f16).data(), ref_bias.data(), static_cast<size_t>(C) * N);
+        worst_nobias_abs = std::max(worst_nobias_abs, e0.max_abs);
+        worst_bias_abs   = std::max(worst_bias_abs,   e1.max_abs);
+        worst_f16_rel    = std::max(worst_f16_rel,    e2.rel_l2);
+    }
+
+    const bool ok = (worst_nobias_abs <= 1e-5 && worst_bias_abs <= 1e-5 && worst_f16_rel < 1e-3);
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "C={1,7,32,64,65}: nobias max=%.2e | bias max=%.2e | f16 relL2=%.2e",
+                  worst_nobias_abs, worst_bias_abs, worst_f16_rel);
+    record("Prefill q4_g64_gemm_f32/f16 vs GEMV (C=1,7,32,64,65, +/-bias)", ok, buf);
+}
+
+static void test_batched_prefill_causal_attn(std::mt19937& rng) {
+    struct Shape { uint32_t nh, nkv, hd; };
+    const Shape shapes[] = { {14u, 2u, 64u}, {16u, 8u, 128u} };
+    const uint32_t total_len = 256u;
+    const uint32_t chunk_sz  = 64u;
+    const uint32_t max_seq   = 512u;
+
+    double worst_f32_rel = 0.0, worst_f32_abs = 0.0;
+    double worst_f16_rel = 0.0, worst_f16_abs = 0.0;
+    int chunks_checked = 0;
+
+    for (const auto& sh : shapes) {
+        const float scale = 1.0f / std::sqrt(static_cast<float>(sh.hd));
+        const size_t q_stride  = static_cast<size_t>(sh.nh) * sh.hd;
+        const size_t kv_stride = static_cast<size_t>(sh.nkv) * sh.hd;
+
+        std::vector<float> q_all_f(total_len * q_stride), k_all_f(total_len * kv_stride), v_all_f(total_len * kv_stride);
+        fill_random(q_all_f, rng, 0.7f);
+        fill_random(k_all_f, rng, 0.7f);
+        fill_random(v_all_f, rng, 0.7f);
+        auto q_all_h = vec_f32_to_f16(q_all_f);
+        auto k_all_h = vec_f32_to_f16(k_all_f);
+        auto v_all_h = vec_f32_to_f16(v_all_f);
+
+        // Sequential KV caches + outputs
+        const size_t kv_elems = static_cast<size_t>(sh.nkv) * max_seq * sh.hd;
+        std::vector<float>    k_seq_f32(kv_elems, 0.0f), v_seq_f32(kv_elems, 0.0f);
+        std::vector<uint16_t> k_seq_f16(kv_elems, 0u),   v_seq_f16(kv_elems, 0u);
+        std::vector<uint16_t> out_seq_f32(total_len * q_stride, 0u);
+        std::vector<uint16_t> out_seq_f16(total_len * q_stride, 0u);
+
+        std::vector<float> q_rot_one(q_stride);
+        for (uint32_t pos = 0; pos < total_len; ++pos) {
+            const RopeKvParams rp{sh.nh, sh.nkv, sh.hd, pos, max_seq, 1000000.0f, 1.0f, 0u};
+            const DecodeAttnParams ap{sh.nh, sh.nkv, sh.hd, pos + 1u, max_seq, 1u, scale, 0u};
+
+            sim_rope_kv_append_f32(q_all_h.data() + pos * q_stride, k_all_h.data() + pos * kv_stride,
+                                   v_all_h.data() + pos * kv_stride, q_rot_one.data(),
+                                   k_seq_f32.data(), v_seq_f32.data(), rp);
+            ref_decode_attn_f32_serial(q_rot_one.data(), k_seq_f32.data(), v_seq_f32.data(),
+                                       out_seq_f32.data() + pos * q_stride, ap);
+
+            sim_rope_kv_append_f16(q_all_h.data() + pos * q_stride, k_all_h.data() + pos * kv_stride,
+                                   v_all_h.data() + pos * kv_stride, q_rot_one.data(),
+                                   k_seq_f16.data(), v_seq_f16.data(), rp);
+            ref_decode_attn_f16_serial(q_rot_one.data(), k_seq_f16.data(), v_seq_f16.data(),
+                                       out_seq_f16.data() + pos * q_stride, ap);
+        }
+
+        // Chunked batched KV caches + outputs (pos0 = 0, 64, 128, 192)
+        std::vector<float>    k_bat_f32(kv_elems, 0.0f), v_bat_f32(kv_elems, 0.0f);
+        std::vector<uint16_t> k_bat_f16(kv_elems, 0u),   v_bat_f16(kv_elems, 0u);
+        std::vector<uint16_t> out_bat_f32(total_len * q_stride, 0u);
+        std::vector<uint16_t> out_bat_f16(total_len * q_stride, 0u);
+
+        std::vector<float> q_rot_chunk(chunk_sz * q_stride);
+        for (uint32_t pos0 = 0; pos0 < total_len; pos0 += chunk_sz) {
+            const uint32_t c_len = std::min(chunk_sz, total_len - pos0);
+            const PrefillRopeKvParams rp{sh.nh, sh.nkv, sh.hd, pos0, max_seq, c_len, 1000000.0f, 1.0f};
+            const PrefillAttnParams   ap{sh.nh, sh.nkv, sh.hd, pos0, c_len, max_seq, scale, 0u};
+
+            sim_rope_kv_append_batch_f32(q_all_h.data() + pos0 * q_stride, k_all_h.data() + pos0 * kv_stride,
+                                         v_all_h.data() + pos0 * kv_stride, q_rot_chunk.data(),
+                                         k_bat_f32.data(), v_bat_f32.data(), rp);
+            sim_prefill_causal_attn_f32(q_rot_chunk.data(), k_bat_f32.data(), v_bat_f32.data(),
+                                        out_bat_f32.data() + pos0 * q_stride, ap);
+
+            sim_rope_kv_append_batch_f16(q_all_h.data() + pos0 * q_stride, k_all_h.data() + pos0 * kv_stride,
+                                         v_all_h.data() + pos0 * kv_stride, q_rot_chunk.data(),
+                                         k_bat_f16.data(), v_bat_f16.data(), rp);
+            sim_prefill_causal_attn_f16(q_rot_chunk.data(), k_bat_f16.data(), v_bat_f16.data(),
+                                        out_bat_f16.data() + pos0 * q_stride, ap);
+            ++chunks_checked;
+        }
+
+        auto e32 = compute_error(vec_f16_to_f32(out_bat_f32).data(), vec_f16_to_f32(out_seq_f32).data(), total_len * q_stride);
+        auto e16 = compute_error(vec_f16_to_f32(out_bat_f16).data(), vec_f16_to_f32(out_seq_f16).data(), total_len * q_stride);
+        worst_f32_rel = std::max(worst_f32_rel, e32.rel_l2);
+        worst_f32_abs = std::max(worst_f32_abs, e32.max_abs);
+        worst_f16_rel = std::max(worst_f16_rel, e16.rel_l2);
+        worst_f16_abs = std::max(worst_f16_abs, e16.max_abs);
+    }
+
+    // Also verify long-context multi-chunk handoff at L = 512, 2048, 4096 (last chunk C=64 vs serial decode_attn)
+    double worst_long_f16_rel = 0.0;
+    const uint32_t long_lens[] = {512u, 2048u, 4096u};
+    for (uint32_t L : long_lens) {
+        const uint32_t nh = 4u, nkv = 2u, hd = 64u, c_len = 64u;
+        const uint32_t pos0 = L - c_len;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+        std::vector<float> kf(static_cast<size_t>(nkv) * L * hd), vf(static_cast<size_t>(nkv) * L * hd);
+        std::vector<float> qf(static_cast<size_t>(c_len) * nh * hd);
+        fill_random(kf, rng, 0.5f); fill_random(vf, rng, 0.5f); fill_random(qf, rng, 0.5f);
+        auto kh = vec_f32_to_f16(kf), vh = vec_f32_to_f16(vf);
+
+        std::vector<uint16_t> out_bat(static_cast<size_t>(c_len) * nh * hd);
+        const PrefillAttnParams ap{nh, nkv, hd, pos0, c_len, L, scale, 0u};
+        sim_prefill_causal_attn_f16(qf.data(), kh.data(), vh.data(), out_bat.data(), ap);
+
+        // Compare final token (t = c_len - 1, causal_len = L) vs ref_decode_attn_f16_serial
+        std::vector<uint16_t> out_ser(static_cast<size_t>(nh) * hd);
+        const DecodeAttnParams dap{nh, nkv, hd, L, L, 1u, scale, 0u};
+        ref_decode_attn_f16_serial(qf.data() + static_cast<size_t>(c_len - 1u) * nh * hd,
+                                   kh.data(), vh.data(), out_ser.data(), dap);
+        auto el = compute_error(vec_f16_to_f32(out_bat).data() + static_cast<size_t>(c_len - 1u) * nh * hd,
+                                vec_f16_to_f32(out_ser).data(), static_cast<size_t>(nh) * hd);
+        worst_long_f16_rel = std::max(worst_long_f16_rel, el.rel_l2);
+    }
+
+    const bool ok = (worst_f32_rel < 1e-3 && worst_f32_abs < 1e-3 &&
+                     worst_f16_rel < 1e-3 && worst_f16_abs < 1e-3 &&
+                     worst_long_f16_rel < 1e-3);
+    char buf[256];
+    std::snprintf(buf, sizeof(buf), "%d chunks (hd=64/128) + L=512/2048/4096: f32=%.2e f16=%.2e long=%.2e",
+                  chunks_checked, worst_f32_rel, worst_f16_rel, worst_long_f16_rel);
+    record("Prefill causal_attn_f32/f16 vs sequential decode_attn (L=1..4096)", ok, buf);
+}
+
+static void test_prefill_and_tf_cli_parsing() {
+    PrefillMode pm = PrefillMode::SEQUENTIAL_TOKEN_BY_TOKEN;
+    uint32_t chunk = 0u;
+    bool ok = true;
+    ok = ok && parse_prefill_mode_arg("batched", pm) && (pm == PrefillMode::BATCHED_CHUNKED);
+    ok = ok && parse_prefill_mode_arg("sequential", pm) && (pm == PrefillMode::SEQUENTIAL_TOKEN_BY_TOKEN);
+    ok = ok && !parse_prefill_mode_arg("bogus", pm);
+
+    ok = ok && parse_prefill_chunk_arg("64", chunk) && (chunk == 64u);
+    ok = ok && parse_prefill_chunk_arg("1", chunk) && (chunk == 1u);
+    ok = ok && !parse_prefill_chunk_arg("0", chunk);
+    ok = ok && !parse_prefill_chunk_arg("-4", chunk);
+    ok = ok && !parse_prefill_chunk_arg("64x", chunk);
+
+    const std::string tf_path = "/tmp/a7_test_tf_ids.txt";
+    {
+        std::ofstream ofs(tf_path);
+        ofs << "11, 22, 33\n44 55\n";
+    }
+    std::vector<uint32_t> tf_ids;
+    std::string err;
+    ok = ok && resolve_teacher_forced_ids("", tf_path, tf_ids, err);
+    ok = ok && (tf_ids.size() == 5u && tf_ids[0] == 11u && tf_ids[4] == 55u);
+    ok = ok && !resolve_teacher_forced_ids("1,2", tf_path, tf_ids, err); // mutually exclusive
+    std::remove(tf_path.c_str());
+
+    record("Prefill mode/chunk & teacher-forced-ids-file CLI parsing", ok,
+           ok ? "batched|sequential, chunk 1..4096, tf-ids file + mutual exclusion ok" : "FAIL");
+}
+
 int main() {
     std::mt19937 rng(20261223u);
 
@@ -1783,6 +2003,9 @@ int main() {
     test_fp16_kv_and_split_kv_matrix(rng);
     test_safetensors_nocache_threshold_routing(rng);
     test_prompt_ids_hash_and_resolution();
+    test_batched_prefill_q4_gemm(rng);
+    test_batched_prefill_causal_attn(rng);
+    test_prefill_and_tf_cli_parsing();
 
     // Summary table
     std::printf("\n==========================================================================================\n");

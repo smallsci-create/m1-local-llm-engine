@@ -1410,12 +1410,15 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                      const std::string& kv_dtype_str,
                      int32_t split_kv_mode,
                      const std::string& split_kv_label,
+                     PrefillMode prefill_mode_req,
+                     uint32_t prefill_chunk_req,
                      const SafetensorsLoadOptions& load_opts,
                      bool emit_json,
                      const std::string& dump_logits_path,
                      bool eos_stop,
                      uint32_t warmup_runs,
                      const std::string& teacher_force_csv,
+                     const std::string& teacher_force_file,
                      const std::string& dump_step_logits_path) {
     E2eKvFormat kv_fmt = E2eKvFormat::FP32;
     if (kv_dtype_str == "fp32" || kv_dtype_str == "FP32" || kv_dtype_str.empty()) {
@@ -1454,8 +1457,9 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     const auto t_load1 = std::chrono::steady_clock::now();
     const double load_ms = std::chrono::duration<double, std::milli>(t_load1 - t_load0).count();
 
-    id<MTLLibrary> gemvLib = compile_library(device, "q4_gemv_apple7.metal");
-    id<MTLLibrary> opsLib  = compile_library(device, "decode_ops_apple7.metal");
+    id<MTLLibrary> gemvLib    = compile_library(device, "q4_gemv_apple7.metal");
+    id<MTLLibrary> opsLib     = compile_library(device, "decode_ops_apple7.metal");
+    id<MTLLibrary> prefillLib = compile_library(device, "prefill_ops_apple7.metal");
 
     id<MTLComputePipelineState> psoGemv         = make_pipeline(device, gemvLib, "q4_g64_gemv_f16");
     id<MTLComputePipelineState> psoGemvBias     = make_pipeline(device, gemvLib, "q4_g64_gemv_bias_f16");
@@ -1471,6 +1475,17 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     id<MTLComputePipelineState> psoAttnF16Split = make_pipeline(device, opsLib,  "decode_attn_f16_split");
     id<MTLComputePipelineState> psoAttnReduce   = make_pipeline(device, opsLib,  "decode_attn_reduce");
     id<MTLComputePipelineState> psoQkNorm       = make_pipeline(device, opsLib,  "qk_rmsnorm_f16");
+    id<MTLComputePipelineState> psoGemmF16      = make_pipeline(device, prefillLib, "q4_g64_gemm_f16");
+    id<MTLComputePipelineState> psoEmbedBatchQ4 = make_pipeline(device, prefillLib, "embed_gather_batch_q4_f16");
+    id<MTLComputePipelineState> psoEmbedBatch16 = make_pipeline(device, prefillLib, "embed_gather_batch_f16");
+    id<MTLComputePipelineState> psoRmsBatch     = make_pipeline(device, prefillLib, "rmsnorm_batch_f16_f32");
+    id<MTLComputePipelineState> psoQkNormBatch  = make_pipeline(device, prefillLib, "qk_norm_batch_f16");
+    id<MTLComputePipelineState> psoRopeBatchF32 = make_pipeline(device, prefillLib, "rope_kv_append_batch_f32");
+    id<MTLComputePipelineState> psoRopeBatchF16 = make_pipeline(device, prefillLib, "rope_kv_append_batch_f16");
+    id<MTLComputePipelineState> psoAttnBatchF32 = make_pipeline(device, prefillLib, "prefill_causal_attn_f32");
+    id<MTLComputePipelineState> psoAttnBatchF16 = make_pipeline(device, prefillLib, "prefill_causal_attn_f16");
+    id<MTLComputePipelineState> psoSwigluBatch  = make_pipeline(device, prefillLib, "swiglu_batch_f16");
+    id<MTLComputePipelineState> psoAddResBatch  = make_pipeline(device, prefillLib, "residual_add_batch_f16");
 
     const uint32_t D      = model.cfg.hidden_size;
     const uint32_t n_L    = model.cfg.num_hidden_layers;
@@ -1540,6 +1555,46 @@ int run_e2e_q4_metal(id<MTLDevice> device,
     id<MTLBuffer> bSilu    = mkEmpty(inter * 2u);
     id<MTLBuffer> bMlpOut  = mkEmpty(D * 2u);
     id<MTLBuffer> bLogits  = mkEmpty(V * sizeof(float));
+
+    const bool use_batched_prefill =
+        (prefill_mode_req == PrefillMode::BATCHED_CHUNKED) &&
+        (prompt_ids.size() > 1u);
+    const PrefillMode eff_prefill_mode = use_batched_prefill
+        ? PrefillMode::BATCHED_CHUNKED
+        : PrefillMode::SEQUENTIAL_TOKEN_BY_TOKEN;
+    const uint32_t eff_prefill_chunk = use_batched_prefill ? prefill_chunk_req : 1u;
+    const uint32_t max_chunk = use_batched_prefill
+        ? std::min<uint32_t>(static_cast<uint32_t>(prompt_ids.size()), prefill_chunk_req)
+        : 1u;
+
+    id<MTLBuffer> bEmbedQ4 = nil;
+    id<MTLBuffer> bEmbedF16 = nil;
+    id<MTLBuffer> bTokIds = nil;
+    id<MTLBuffer> bH_c = nil, bNorm_c = nil, bQ_c = nil, bK_c = nil, bV_c = nil;
+    id<MTLBuffer> bQRot_c = nil, bAttnCtx_c = nil, bOOut_c = nil;
+    id<MTLBuffer> bGate_c = nil, bUp_c = nil, bSilu_c = nil, bMlpOut_c = nil;
+    if (use_batched_prefill) {
+        if (model.embed_is_q4) {
+            bEmbedQ4 = model.tied_lm_head
+                ? bLmW
+                : mkBuf(model.embed_q4.blocks.data(), model.embed_q4.blocks.size() * sizeof(Q4G64Block));
+        } else {
+            bEmbedF16 = mkBuf(model.embed_f16.data(), model.embed_f16.size() * 2u);
+        }
+        bTokIds    = mkEmpty(static_cast<size_t>(max_chunk) * sizeof(uint32_t));
+        bH_c       = mkEmpty(static_cast<size_t>(max_chunk) * D * 2u);
+        bNorm_c    = mkEmpty(static_cast<size_t>(max_chunk) * D * 2u);
+        bQ_c       = mkEmpty(static_cast<size_t>(max_chunk) * q_dim * 2u);
+        bK_c       = mkEmpty(static_cast<size_t>(max_chunk) * kv_dim * 2u);
+        bV_c       = mkEmpty(static_cast<size_t>(max_chunk) * kv_dim * 2u);
+        bQRot_c    = mkEmpty(static_cast<size_t>(max_chunk) * q_dim * sizeof(float));
+        bAttnCtx_c = mkEmpty(static_cast<size_t>(max_chunk) * q_dim * 2u);
+        bOOut_c    = mkEmpty(static_cast<size_t>(max_chunk) * D * 2u);
+        bGate_c    = mkEmpty(static_cast<size_t>(max_chunk) * inter * 2u);
+        bUp_c      = mkEmpty(static_cast<size_t>(max_chunk) * inter * 2u);
+        bSilu_c    = mkEmpty(static_cast<size_t>(max_chunk) * inter * 2u);
+        bMlpOut_c  = mkEmpty(static_cast<size_t>(max_chunk) * D * 2u);
+    }
 
     std::printf("====================================================================================================\n");
     std::printf(" Apple7 M1 Metal Decode Engine — Real-Weight E2E Forward & Greedy Decode (CI_MEASURED_M1, %s KV, split_kv=%s)\n",
@@ -1756,12 +1811,208 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         return true;
     };
 
+    auto forward_prefill_chunk_gpu = [&](const uint32_t* tok_ptr, uint32_t C, uint32_t pos0,
+                                         bool compute_last_logits,
+                                         double& out_gpu_ms, double& out_wall_ms) -> bool {
+        if (C == 0u || C > max_chunk || pos0 + C > max_seq) return false;
+        for (uint32_t t = 0; t < C; ++t) {
+            if (tok_ptr[t] >= V) return false;
+        }
+        std::memcpy([bTokIds contents], tok_ptr, static_cast<size_t>(C) * sizeof(uint32_t));
+
+        const auto tw0 = std::chrono::steady_clock::now();
+        @autoreleasepool {
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+
+            // 0. Batched embedding gather on GPU
+            const PrefillEmbedParams ep{C, D, D / A7_Q4_GROUP_SIZE, V};
+            if (model.embed_is_q4) {
+                [enc setComputePipelineState:psoEmbedBatchQ4];
+                [enc setBuffer:bEmbedQ4 offset:0 atIndex:0];
+                [enc setBuffer:bTokIds offset:0 atIndex:1];
+                [enc setBuffer:bH_c offset:0 atIndex:2];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake(D / A7_Q4_GROUP_SIZE, C, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+            } else {
+                [enc setComputePipelineState:psoEmbedBatch16];
+                [enc setBuffer:bEmbedF16 offset:0 atIndex:0];
+                [enc setBuffer:bTokIds offset:0 atIndex:1];
+                [enc setBuffer:bH_c offset:0 atIndex:2];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((D + 255u) / 256u, C, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            auto encGemm = [&](id<MTLBuffer> bW, id<MTLBuffer> bX, id<MTLBuffer> bY,
+                               id<MTLBuffer> bBias, uint32_t N_out, uint32_t K_in) {
+                const Q4GemmParams gp{C, N_out, K_in, K_in / A7_Q4_GROUP_SIZE,
+                                      (bBias != nil) ? 1u : 0u, 0u, 0u, 0u};
+                [enc setComputePipelineState:psoGemmF16];
+                [enc setBuffer:bW offset:0 atIndex:0];
+                [enc setBuffer:bX offset:0 atIndex:1];
+                [enc setBuffer:bY offset:0 atIndex:2];
+                [enc setBytes:&gp length:sizeof(gp) atIndex:3];
+                [enc setBuffer:(bBias != nil ? bBias : bY) offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake((N_out + 31u) / 32u, (C + 31u) / 32u, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            };
+
+            for (uint32_t l = 0; l < n_L; ++l) {
+                const MetalLayerBuffers& ml = mlayers[l];
+
+                // 1. Pre-attention batched RMSNorm
+                const PrefillRmsNormParams rn_in{D, eps, 0u, C};
+                [enc setComputePipelineState:psoRmsBatch];
+                [enc setBuffer:bH_c offset:0 atIndex:0];
+                [enc setBuffer:bH_c offset:0 atIndex:1];
+                [enc setBuffer:ml.input_ln offset:0 atIndex:2];
+                [enc setBuffer:bNorm_c offset:0 atIndex:3];
+                [enc setBytes:&rn_in length:sizeof(rn_in) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(C, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // 2. Q, K, V batched Q4 GEMM (+ optional Qwen2 biases)
+                encGemm(ml.q_w, bNorm_c, bQ_c, ml.q_b, q_dim, D);
+                encGemm(ml.k_w, bNorm_c, bK_c, ml.k_b, kv_dim, D);
+                encGemm(ml.v_w, bNorm_c, bV_c, ml.v_b, kv_dim, D);
+
+                // 2b. Optional per-head QK-norm (Qwen3)
+                if (ml.q_norm != nil) {
+                    const PrefillQkNormParams qkn{hd, eps, n_h, C};
+                    [enc setComputePipelineState:psoQkNormBatch];
+                    [enc setBuffer:bQ_c offset:0 atIndex:0];
+                    [enc setBuffer:ml.q_norm offset:0 atIndex:1];
+                    [enc setBytes:&qkn length:sizeof(qkn) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_h, C, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+                if (ml.k_norm != nil) {
+                    const PrefillQkNormParams qkn{hd, eps, n_kv, C};
+                    [enc setComputePipelineState:psoQkNormBatch];
+                    [enc setBuffer:bK_c offset:0 atIndex:0];
+                    [enc setBuffer:ml.k_norm offset:0 atIndex:1];
+                    [enc setBytes:&qkn length:sizeof(qkn) atIndex:2];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_kv, C, 1)
+                        threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                }
+
+                // 3. Batched RoPE + KV cache append (FP32 or FP16)
+                const PrefillRopeKvParams rp{n_h, n_kv, hd, pos0, max_seq, C, theta, 1.0f};
+                [enc setComputePipelineState:(kv_fmt == E2eKvFormat::FP16) ? psoRopeBatchF16 : psoRopeBatchF32];
+                [enc setBuffer:bQ_c offset:0 atIndex:0];
+                [enc setBuffer:bK_c offset:0 atIndex:1];
+                [enc setBuffer:bV_c offset:0 atIndex:2];
+                [enc setBuffer:bQRot_c offset:0 atIndex:3];
+                [enc setBuffer:ml.k_cache offset:0 atIndex:4];
+                [enc setBuffer:ml.v_cache offset:0 atIndex:5];
+                [enc setBytes:&rp length:sizeof(rp) atIndex:6];
+                [enc dispatchThreadgroups:MTLSizeMake(n_h + n_kv, C, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // 4. Batched Causal GQA Attention (0..pos0+t, FP32 online softmax)
+                const PrefillAttnParams ap{n_h, n_kv, hd, pos0, C, max_seq, attn_scale, 0u};
+                [enc setComputePipelineState:(kv_fmt == E2eKvFormat::FP16) ? psoAttnBatchF16 : psoAttnBatchF32];
+                [enc setBuffer:bQRot_c offset:0 atIndex:0];
+                [enc setBuffer:ml.k_cache offset:0 atIndex:1];
+                [enc setBuffer:ml.v_cache offset:0 atIndex:2];
+                [enc setBuffer:bAttnCtx_c offset:0 atIndex:3];
+                [enc setBytes:&ap length:sizeof(ap) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(n_h, C, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // 5. Output projection GEMM
+                encGemm(ml.o_w, bAttnCtx_c, bOOut_c, nil, D, q_dim);
+
+                // 6. Fused residual add (h += o_out) + post-attention RMSNorm
+                const PrefillRmsNormParams rn_post{D, eps, 1u, C};
+                [enc setComputePipelineState:psoRmsBatch];
+                [enc setBuffer:bH_c offset:0 atIndex:0];
+                [enc setBuffer:bOOut_c offset:0 atIndex:1];
+                [enc setBuffer:ml.post_attn_ln offset:0 atIndex:2];
+                [enc setBuffer:bNorm_c offset:0 atIndex:3];
+                [enc setBytes:&rn_post length:sizeof(rn_post) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(C, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                // 7. Batched SwiGLU MLP
+                encGemm(ml.gate_w, bNorm_c, bGate_c, nil, inter, D);
+                encGemm(ml.up_w,   bNorm_c, bUp_c,   nil, inter, D);
+
+                const SiluMulParams sp{C * inter, 0u, 0u, 0u};
+                [enc setComputePipelineState:psoSwigluBatch];
+                [enc setBuffer:bGate_c offset:0 atIndex:0];
+                [enc setBuffer:bUp_c offset:0 atIndex:1];
+                [enc setBuffer:bSilu_c offset:0 atIndex:2];
+                [enc setBytes:&sp length:sizeof(sp) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((C * inter + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                encGemm(ml.down_w, bSilu_c, bMlpOut_c, nil, D, inter);
+
+                // 8. Batched MLP residual add (h += mlp_out)
+                const SiluMulParams rp_add{C * D, 0u, 0u, 0u};
+                [enc setComputePipelineState:psoAddResBatch];
+                [enc setBuffer:bH_c offset:0 atIndex:0];
+                [enc setBuffer:bMlpOut_c offset:0 atIndex:1];
+                [enc setBytes:&rp_add length:sizeof(rp_add) atIndex:2];
+                [enc dispatchThreadgroups:MTLSizeMake((C * D + 255u) / 256u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+            }
+
+            if (compute_last_logits) {
+                // 9. Final RMSNorm ONLY on the LAST prompt token (t = C - 1)
+                const NSUInteger last_off = static_cast<NSUInteger>(C - 1u) * static_cast<NSUInteger>(D) * 2u;
+                const RmsNormParams rn_fin{D, eps, 0u, 0u};
+                [enc setComputePipelineState:psoRmsNorm];
+                [enc setBuffer:bH_c offset:last_off atIndex:0];
+                [enc setBuffer:bH_c offset:last_off atIndex:1];
+                [enc setBuffer:bFinalLn offset:0 atIndex:2];
+                [enc setBuffer:bNorm offset:0 atIndex:3];
+                [enc setBytes:&rn_fin length:sizeof(rn_fin) atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                // 10. Tied/untied Q4 LM Head -> FP32 logits[V] (single last token)
+                const GemvParams gp_lm{V, D, D / A7_Q4_GROUP_SIZE, 0u};
+                [enc setComputePipelineState:psoGemvF32];
+                [enc setBuffer:bLmW offset:0 atIndex:0];
+                [enc setBuffer:bNorm offset:0 atIndex:1];
+                [enc setBuffer:bLogits offset:0 atIndex:2];
+                [enc setBytes:&gp_lm length:sizeof(gp_lm) atIndex:3];
+                [enc dispatchThreadgroups:MTLSizeMake((V + 15u) / 16u, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(32, 4, 1)];
+            }
+
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            const double g0 = [cb GPUStartTime];
+            const double g1 = [cb GPUEndTime];
+            out_gpu_ms = (g1 > g0) ? ((g1 - g0) * 1000.0) : 0.0;
+        }
+        const auto tw1 = std::chrono::steady_clock::now();
+        out_wall_ms = std::chrono::duration<double, std::milli>(tw1 - tw0).count();
+        if (out_gpu_ms <= 0.0) out_gpu_ms = out_wall_ms;
+        return true;
+    };
+
     // Optional untimed warm-up runs (for warm-to-warm alternating speed trials)
     for (uint32_t w = 0; w < warmup_runs; ++w) {
         uint32_t wpos = 0u;
         double dg = 0.0, dw = 0.0;
-        for (size_t i = 0; i < prompt_ids.size(); ++i) {
-            forward_token_gpu(prompt_ids[i], wpos++, (i + 1u == prompt_ids.size()), dg, dw);
+        if (use_batched_prefill) {
+            while (wpos < static_cast<uint32_t>(prompt_ids.size())) {
+                const uint32_t rem = static_cast<uint32_t>(prompt_ids.size()) - wpos;
+                const uint32_t c_len = std::min(rem, prefill_chunk_req);
+                const bool is_last = (wpos + c_len == static_cast<uint32_t>(prompt_ids.size()));
+                forward_prefill_chunk_gpu(prompt_ids.data() + wpos, c_len, wpos, is_last, dg, dw);
+                wpos += c_len;
+            }
+        } else {
+            for (size_t i = 0; i < prompt_ids.size(); ++i) {
+                forward_token_gpu(prompt_ids[i], wpos++, (i + 1u == prompt_ids.size()), dg, dw);
+            }
         }
         std::vector<float> wlog(V, 0.0f);
         std::memcpy(wlog.data(), [bLogits contents], V * sizeof(float));
@@ -1776,15 +2027,31 @@ int run_e2e_q4_metal(id<MTLDevice> device,
 
     uint32_t pos = 0u;
     double prefill_gpu_ms = 0.0, prefill_wall_ms = 0.0;
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        const bool need_logits = (i + 1u == prompt_ids.size());
-        double g_ms = 0.0, w_ms = 0.0;
-        if (!forward_token_gpu(prompt_ids[i], pos++, need_logits, g_ms, w_ms)) {
-            std::fprintf(stderr, "[ERROR] Metal forward_token_gpu failed during prefill at pos=%u\n", pos - 1u);
-            return 1;
+    if (use_batched_prefill) {
+        while (pos < static_cast<uint32_t>(prompt_ids.size())) {
+            const uint32_t rem = static_cast<uint32_t>(prompt_ids.size()) - pos;
+            const uint32_t c_len = std::min(rem, prefill_chunk_req);
+            const bool is_last = (pos + c_len == static_cast<uint32_t>(prompt_ids.size()));
+            double g_ms = 0.0, w_ms = 0.0;
+            if (!forward_prefill_chunk_gpu(prompt_ids.data() + pos, c_len, pos, is_last, g_ms, w_ms)) {
+                std::fprintf(stderr, "[ERROR] Metal forward_prefill_chunk_gpu failed at pos0=%u len=%u\n", pos, c_len);
+                return 1;
+            }
+            prefill_gpu_ms  += g_ms;
+            prefill_wall_ms += w_ms;
+            pos += c_len;
         }
-        prefill_gpu_ms  += g_ms;
-        prefill_wall_ms += w_ms;
+    } else {
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            const bool need_logits = (i + 1u == prompt_ids.size());
+            double g_ms = 0.0, w_ms = 0.0;
+            if (!forward_token_gpu(prompt_ids[i], pos++, need_logits, g_ms, w_ms)) {
+                std::fprintf(stderr, "[ERROR] Metal forward_token_gpu failed during prefill at pos=%u\n", pos - 1u);
+                return 1;
+            }
+            prefill_gpu_ms  += g_ms;
+            prefill_wall_ms += w_ms;
+        }
     }
 
     std::vector<float> logits(V, 0.0f);
@@ -1801,34 +2068,29 @@ int run_e2e_q4_metal(id<MTLDevice> device,
 
     // Teacher-forced mode: feed the exact provided token IDs at each step
     // (instead of our own argmax) and dump every step's full FP32 logit vector.
-    if (!teacher_force_csv.empty()) {
+    if (!teacher_force_csv.empty() || !teacher_force_file.empty()) {
         std::vector<uint32_t> tf_ids;
-        std::stringstream tfs(teacher_force_csv);
-        std::string item;
-        while (std::getline(tfs, item, ',')) {
-            if (item.empty()) continue;
-            char* endp = nullptr;
-            const unsigned long val = std::strtoul(item.c_str(), &endp, 10);
-            if (!endp || *endp != '\0') {
-                std::fprintf(stderr, "[ERROR] invalid teacher-force token id: '%s'\n", item.c_str());
+        {
+            std::string tferr;
+            if (!resolve_teacher_forced_ids(teacher_force_csv, teacher_force_file, tf_ids, tferr)) {
+                std::fprintf(stderr, "[ERROR] %s\n", tferr.c_str());
                 return 1;
             }
-            tf_ids.push_back(static_cast<uint32_t>(val));
         }
-        if (tf_ids.empty()) {
-            std::fprintf(stderr, "[ERROR] --teacher-force-ids must contain at least one token id\n");
-            return 1;
-        }
+        const std::string tf_ids_hash = fnv1a64_prompt_ids_hex(tf_ids);
         std::ofstream tfofs;
         if (!dump_step_logits_path.empty()) {
             tfofs.open(dump_step_logits_path, std::ios::binary);
             if (!tfofs) {
-                std::fprintf(stderr, "[ERROR] failed to open --dump-step-logits path: %s\n", dump_step_logits_path.c_str());
+                std::fprintf(stderr, "[ERROR] failed to open --dump-tf-logits/--dump-step-logits path: %s\n",
+                             dump_step_logits_path.c_str());
                 return 1;
             }
         }
         std::vector<uint32_t> tf_top1;
         std::vector<float> tf_top1_val;
+        tf_top1.reserve(tf_ids.size());
+        tf_top1_val.reserve(tf_ids.size());
         for (size_t s = 0; s < tf_ids.size(); ++s) {
             if (tfofs.is_open()) {
                 tfofs.write(reinterpret_cast<const char*>(logits.data()),
@@ -1852,15 +2114,27 @@ int run_e2e_q4_metal(id<MTLDevice> device,
             }
         }
         if (tfofs.is_open()) tfofs.close();
-        std::printf(" TEACHER_FORCED: %zu steps | vocab=%u | step_logits=%s\n",
-                    tf_ids.size(), V, dump_step_logits_path.empty() ? "(none)" : dump_step_logits_path.c_str());
+        std::printf(" TEACHER_FORCED: tf_steps=%zu | tf_ids_hash=%s | vocab=%u | kv_dtype=%s | prefill_mode=%s | prefill_chunk_size=%u | tf_logits=%s\n",
+                    tf_ids.size(), tf_ids_hash.c_str(), V, e2e_kv_format_name(kv_fmt),
+                    prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
+                    dump_step_logits_path.empty() ? "(none)" : dump_step_logits_path.c_str());
         std::printf(" TF_TOP1=");
         for (size_t i = 0; i < tf_top1.size(); ++i) std::printf("%s%u", (i == 0u) ? "" : ",", tf_top1[i]);
         std::printf("\n");
-        std::printf(" M1_E2E_TF|provenance=CI_MEASURED_M1|kv_fmt=%s|kv_dtype=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=sequential_token_by_token|steps=%zu|vocab=%u\n",
-                    e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt),
+        std::printf(" M1_E2E_TF|provenance=CI_MEASURED_M1|kv_fmt=%s|kv_dtype=%s|split_kv=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=%s|prefill_chunk_size=%u|tf_steps=%zu|tf_ids_hash=%s|vocab=%u\n",
+                    e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt), split_kv_label.c_str(),
                     prompt_ids.size(), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
-                    tf_ids.size(), V);
+                    prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
+                    tf_ids.size(), tf_ids_hash.c_str(), V);
+        if (emit_json) {
+            std::printf("{\"provenance\":\"CI_MEASURED_M1\",\"mode\":\"teacher_forced\",\"checkpoint\":\"%s\",\"model_type\":\"%s\",\"kv_dtype\":\"%s\",\"split_kv\":\"%s\",\"prompt_len\":%zu,\"prompt_ids_hash\":\"%s\",\"prompt_source\":\"%s\",\"prefill_mode\":\"%s\",\"prefill_chunk_size\":%u,\"prefill_gpu_ms\":%.3f,\"prefill_wall_ms\":%.3f,\"tf_steps\":%zu,\"tf_ids_hash\":\"%s\",\"vocab\":%u}\n",
+                        checkpoint_dir.c_str(), model.cfg.model_type.c_str(),
+                        e2e_kv_format_name(kv_fmt), split_kv_label.c_str(),
+                        prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                        prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
+                        prefill_gpu_ms, prefill_wall_ms,
+                        tf_ids.size(), tf_ids_hash.c_str(), V);
+        }
         return 0;
     }
 
@@ -1907,8 +2181,9 @@ int run_e2e_q4_metal(id<MTLDevice> device,
 
     std::printf(" Prefill      : %zu prompt tokens in %.2f ms GPU (%.2f tok/s) / %.2f ms wall (%.2f tok/s) (CI_MEASURED_M1)\n",
                 prompt_ids.size(), prefill_gpu_ms, prefill_gpu_tok_s, prefill_wall_ms, prefill_wall_tok_s);
-    std::printf(" Prompt IDs   : prompt_len=%zu | prompt_ids_hash=%s | prompt_source=%s | prefill_mode=sequential_token_by_token | kv_dtype=%s\n",
-                prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(), e2e_kv_format_name(kv_fmt));
+    std::printf(" Prompt IDs   : prompt_len=%zu | prompt_ids_hash=%s | prompt_source=%s | prefill_mode=%s | prefill_chunk_size=%u | kv_dtype=%s\n",
+                prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                prefill_mode_name(eff_prefill_mode), eff_prefill_chunk, e2e_kv_format_name(kv_fmt));
     std::printf(" Decode       : %zu generated tokens (%u forward steps: %.2f ms/tok GPU = %.2f tok/s | %.2f ms/tok wall = %.2f tok/s, CI_MEASURED_M1)\n",
                 gen_ids.size(), decode_steps, gpu_ms_tok, gpu_tok_s, wall_ms_tok, wall_tok_s);
     std::printf(" First Top-1  : token_id=%u | logit=%.6f\n", gen_ids[0], gen_top1_logits[0]);
@@ -1922,17 +2197,18 @@ int run_e2e_q4_metal(id<MTLDevice> device,
         std::printf("%s%.4f", (i == 0u) ? "" : ",", gen_top1_logits[i]);
     }
     std::printf("\n");
-    std::printf(" M1_E2E_METAL|provenance=CI_MEASURED_M1|kv_fmt=%s|kv_dtype=%s|split_kv=%s|split_kv_eff=%u|kv_bytes=%zu|no_cache=%u|load_ms=%.2f|peak_rss_bytes=%llu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=sequential_token_by_token|prompt_tokens=%zu|gen_tokens=%zu|decode_steps=%u|prefill_gpu_ms=%.2f|prefill_wall_ms=%.2f|prefill_gpu_tok_s=%.3f|prefill_wall_tok_s=%.3f|decode_gpu_ms=%.2f|decode_wall_ms=%.2f|gpu_ms_tok=%.3f|wall_ms_tok=%.3f|gpu_tok_s=%.3f|wall_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
+    std::printf(" M1_E2E_METAL|provenance=CI_MEASURED_M1|kv_fmt=%s|kv_dtype=%s|split_kv=%s|split_kv_eff=%u|kv_bytes=%zu|no_cache=%u|load_ms=%.2f|peak_rss_bytes=%llu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=%s|prefill_chunk_size=%u|prompt_tokens=%zu|gen_tokens=%zu|decode_steps=%u|prefill_gpu_ms=%.2f|prefill_wall_ms=%.2f|prefill_gpu_tok_s=%.3f|prefill_wall_tok_s=%.3f|decode_gpu_ms=%.2f|decode_wall_ms=%.2f|gpu_ms_tok=%.3f|wall_ms_tok=%.3f|gpu_tok_s=%.3f|wall_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
                 e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt), split_kv_label.c_str(), eff_splits_end, total_kv_bytes,
                 load_opts.no_cache ? 1u : 0u, load_ms, static_cast<unsigned long long>(model.load_io_stats.peak_rss_bytes),
                 prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
                 prompt_ids.size(), gen_ids.size(), decode_steps,
                 prefill_gpu_ms, prefill_wall_ms, prefill_gpu_tok_s, prefill_wall_tok_s,
                 decode_gpu_ms, decode_wall_ms,
                 gpu_ms_tok, wall_ms_tok, gpu_tok_s, wall_tok_s,
                 gen_ids[0], gen_top1_logits[0]);
     if (emit_json) {
-        std::printf("{\"provenance\":\"CI_MEASURED_M1\",\"checkpoint\":\"%s\",\"model_type\":\"%s\",\"kv_dtype\":\"%s\",\"split_kv\":\"%s\",\"split_kv_eff\":%u,\"kv_bytes\":%zu,\"no_cache\":%s,\"no_cache_min_bytes\":%llu,\"load_ms\":%.3f,\"peak_rss_bytes\":%llu,\"cached_reads\":%llu,\"cached_bytes\":%llu,\"nocache_reads\":%llu,\"nocache_bytes\":%llu,\"prompt_len\":%zu,\"prompt_ids_hash\":\"%s\",\"prompt_source\":\"%s\",\"prefill_mode\":\"sequential_token_by_token\",\"prefill_tokens\":%zu,\"prefill_gpu_ms\":%.3f,\"prefill_wall_ms\":%.3f,\"prefill_gpu_tok_s\":%.3f,\"prefill_wall_tok_s\":%.3f,\"decode_tokens\":%zu,\"decode_steps\":%u,\"decode_gpu_ms\":%.3f,\"decode_wall_ms\":%.3f,\"decode_gpu_ms_tok\":%.3f,\"decode_wall_ms_tok\":%.3f,\"decode_gpu_tok_s\":%.3f,\"decode_wall_tok_s\":%.3f,\"first_tok\":%u,\"first_logit\":%.6f}\n",
+        std::printf("{\"provenance\":\"CI_MEASURED_M1\",\"checkpoint\":\"%s\",\"model_type\":\"%s\",\"kv_dtype\":\"%s\",\"split_kv\":\"%s\",\"split_kv_eff\":%u,\"kv_bytes\":%zu,\"no_cache\":%s,\"no_cache_min_bytes\":%llu,\"load_ms\":%.3f,\"peak_rss_bytes\":%llu,\"cached_reads\":%llu,\"cached_bytes\":%llu,\"nocache_reads\":%llu,\"nocache_bytes\":%llu,\"prompt_len\":%zu,\"prompt_ids_hash\":\"%s\",\"prompt_source\":\"%s\",\"prefill_mode\":\"%s\",\"prefill_chunk_size\":%u,\"prefill_tokens\":%zu,\"prefill_gpu_ms\":%.3f,\"prefill_wall_ms\":%.3f,\"prefill_gpu_tok_s\":%.3f,\"prefill_wall_tok_s\":%.3f,\"decode_tokens\":%zu,\"decode_steps\":%u,\"decode_gpu_ms\":%.3f,\"decode_wall_ms\":%.3f,\"decode_gpu_ms_tok\":%.3f,\"decode_wall_ms_tok\":%.3f,\"decode_gpu_tok_s\":%.3f,\"decode_wall_tok_s\":%.3f,\"first_tok\":%u,\"first_logit\":%.6f}\n",
                     checkpoint_dir.c_str(), model.cfg.model_type.c_str(),
                     e2e_kv_format_name(kv_fmt), split_kv_label.c_str(), eff_splits_end, total_kv_bytes,
                     load_opts.no_cache ? "true" : "false",
@@ -1944,6 +2220,7 @@ int run_e2e_q4_metal(id<MTLDevice> device,
                     static_cast<unsigned long long>(model.load_io_stats.nocache_reads),
                     static_cast<unsigned long long>(model.load_io_stats.nocache_bytes),
                     prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                    prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
                     prompt_ids.size(), prefill_gpu_ms, prefill_wall_ms, prefill_gpu_tok_s, prefill_wall_tok_s,
                     gen_ids.size(), decode_steps, decode_gpu_ms, decode_wall_ms, gpu_ms_tok, wall_ms_tok, gpu_tok_s, wall_tok_s,
                     gen_ids[0], gen_top1_logits[0]);
@@ -1971,8 +2248,11 @@ int main(int argc, const char* argv[]) {
     std::string e2e_kv_dtype = "fp32";
     int32_t split_kv_mode = 0;
     std::string split_kv_label = "0";
+    PrefillMode prefill_mode_req = PrefillMode::BATCHED_CHUNKED;
+    uint32_t prefill_chunk_req = 64u;
     SafetensorsLoadOptions load_opts = default_safetensors_load_options();
     std::string teacher_force_csv;
+    std::string teacher_force_file;
     std::string dump_step_logits_path;
     bool eos_stop = false;
 
@@ -1999,8 +2279,23 @@ int main(int argc, const char* argv[]) {
         else if (arg == "--dump-logits" && i + 1 < argc)      dump_logits_path = argv[++i];
         else if (arg == "--warmup-runs" && i + 1 < argc)      warmup_runs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
         else if (arg == "--eos-stop")                         eos_stop = true;
-        else if (arg == "--teacher-force-ids" && i + 1 < argc) teacher_force_csv = argv[++i];
-        else if (arg == "--dump-step-logits" && i + 1 < argc)  dump_step_logits_path = argv[++i];
+        else if ((arg == "--teacher-force-ids" || arg == "--teacher-forced-ids") && i + 1 < argc) teacher_force_csv = argv[++i];
+        else if ((arg == "--teacher-force-ids-file" || arg == "--teacher-forced-ids-file") && i + 1 < argc) teacher_force_file = argv[++i];
+        else if ((arg == "--dump-step-logits" || arg == "--dump-tf-logits") && i + 1 < argc) dump_step_logits_path = argv[++i];
+        else if (arg == "--prefill-mode" && i + 1 < argc) {
+            const std::string pm = argv[++i];
+            if (!parse_prefill_mode_arg(pm, prefill_mode_req)) {
+                std::fprintf(stderr, "ERROR: invalid --prefill-mode '%s' (expected batched|sequential)\n", pm.c_str());
+                return 1;
+            }
+        }
+        else if (arg == "--prefill-chunk" && i + 1 < argc) {
+            const std::string pc = argv[++i];
+            if (!parse_prefill_chunk_arg(pc, prefill_chunk_req)) {
+                std::fprintf(stderr, "ERROR: invalid --prefill-chunk '%s' (expected integer 1..4096)\n", pc.c_str());
+                return 1;
+            }
+        }
         else if (arg == "--kv-dtype" && i + 1 < argc)          e2e_kv_dtype = argv[++i];
         else if (arg == "--prefill-len" && i + 1 < argc) {
             prefill_len = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
@@ -2027,7 +2322,7 @@ int main(int argc, const char* argv[]) {
                 return 1;
             }
             id<MTLCommandQueue> queue = [device newCommandQueue];
-            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, prompt_ids_file, max_new_tokens, prefill_len, prefill_len_set, e2e_kv_dtype, split_kv_mode, split_kv_label, load_opts, emit_json, dump_logits_path, eos_stop, warmup_runs, teacher_force_csv, dump_step_logits_path);
+            return run_e2e_q4_metal(device, queue, e2e_dir, prompt_ids_csv, prompt_ids_file, max_new_tokens, prefill_len, prefill_len_set, e2e_kv_dtype, split_kv_mode, split_kv_label, prefill_mode_req, prefill_chunk_req, load_opts, emit_json, dump_logits_path, eos_stop, warmup_runs, teacher_force_csv, teacher_force_file, dump_step_logits_path);
         }
     }
 
@@ -2117,6 +2412,7 @@ int main(int argc, const char* argv[]) {
         id<MTLLibrary> mlaLib     = compile_library(device, "mla_absorbed_apple7.metal");
         id<MTLLibrary> ternaryLib = compile_library(device, "ternary_gemv_apple7.metal");
         id<MTLLibrary> mxfp4Lib   = compile_library(device, "mxfp4_gemv_apple7.metal");
+        id<MTLLibrary> prefillLib = compile_library(device, "prefill_ops_apple7.metal");
 
         id<MTLComputePipelineState> psoGemv       = make_pipeline(device, gemvLib, "q4_g64_gemv_f16");
         id<MTLComputePipelineState> psoMoeId      = make_pipeline(device, gemvLib, "q4_g64_moe_gemv_id_f16");
@@ -2140,6 +2436,12 @@ int main(int argc, const char* argv[]) {
         id<MTLComputePipelineState> psoTernMoeGU  = make_pipeline(device, ternaryLib, "ternary_160_moe_gate_up_silu_f16");
         id<MTLComputePipelineState> psoMxfp4Gemv  = make_pipeline(device, mxfp4Lib,   "mxfp4_g32_gemv_f16");
         id<MTLComputePipelineState> psoMxfp4MoeId = make_pipeline(device, mxfp4Lib,   "mxfp4_g32_moe_gemv_id_f16");
+        id<MTLComputePipelineState> psoPfGemmF32  = make_pipeline(device, prefillLib, "q4_g64_gemm_f32");
+        id<MTLComputePipelineState> psoPfRms      = make_pipeline(device, prefillLib, "rmsnorm_batch_f16_f32");
+        id<MTLComputePipelineState> psoPfQkNorm   = make_pipeline(device, prefillLib, "qk_norm_batch_f16");
+        id<MTLComputePipelineState> psoPfRopeF16  = make_pipeline(device, prefillLib, "rope_kv_append_batch_f16");
+        id<MTLComputePipelineState> psoPfAttnF16  = make_pipeline(device, prefillLib, "prefill_causal_attn_f16");
+        id<MTLComputePipelineState> psoPfSwiglu   = make_pipeline(device, prefillLib, "swiglu_batch_f16");
 
         std::mt19937 rng(20261223u);
         bool all_ok = true;
@@ -2823,6 +3125,148 @@ int main(int argc, const char* argv[]) {
             std::printf("[%s] MXFP4 MoE MUL_MAT_ID (%ux%u, E=%u, active_k=%u/%u) | max=%.2e relL2=%.2e | inactive_untouched=%s | %.1f us/call\n",
                         ok ? "PASS" : "FAIL", N, K, E, active_k, max_k, err.max_abs, err.rel_l2,
                         inactive_zero ? "yes" : "no", us);
+        }
+
+        auto fill_random = [](std::vector<float>& v, std::mt19937& g, float scale) {
+            std::uniform_real_distribution<float> dist(-scale, scale);
+            for (float& x : v) x = dist(g);
+        };
+        // Batched Prefill GPU-vs-CPU Self-Tests (q4_g64_gemm_f32, rmsnorm_batch, qk_norm_batch,
+        // rope_kv_append_batch_f16, prefill_causal_attn_f16, swiglu_batch_f16)
+        {
+            const uint32_t C = 37u, N = 128u, K = 256u, nb = K / A7_Q4_GROUP_SIZE;
+            std::vector<float> W_f(N * K), X_f(C * K), b_f(N);
+            fill_random(W_f, rng, 0.4f); fill_random(X_f, rng, 0.8f); fill_random(b_f, rng, 0.2f);
+            std::vector<Q4G64Block> W_q(N * nb);
+            for (uint32_t r = 0; r < N; ++r) quantize_q4_g64(W_f.data() + r * K, K, W_q.data() + r * nb);
+            auto X_h = vec_f32_to_f16(X_f);
+            auto b_h = vec_f32_to_f16(b_f);
+
+            const Q4GemmParams gp{C, N, K, nb, 1u, 0u, 0u, 0u};
+            id<MTLBuffer> bW = [device newBufferWithBytes:W_q.data() length:W_q.size() * sizeof(Q4G64Block) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bX = [device newBufferWithBytes:X_h.data() length:X_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bB = [device newBufferWithBytes:b_h.data() length:b_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bY = [device newBufferWithLength:C * N * sizeof(float) options:MTLResourceStorageModeShared];
+            double us = benchmark_dispatches(queue, 5, 50, ^(id<MTLComputeCommandEncoder> e) {
+                [e setComputePipelineState:psoPfGemmF32];
+                [e setBuffer:bW offset:0 atIndex:0]; [e setBuffer:bX offset:0 atIndex:1];
+                [e setBuffer:bY offset:0 atIndex:2]; [e setBytes:&gp length:sizeof(gp) atIndex:3];
+                [e setBuffer:bB offset:0 atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake((N + 31u) / 32u, (C + 31u) / 32u, 1) threadsPerThreadgroup:MTLSizeMake(16, 8, 1)];
+            });
+            std::vector<float> gpu_y(C * N), cpu_y(C * N);
+            std::memcpy(gpu_y.data(), [bY contents], C * N * sizeof(float));
+            sim_q4_g64_gemm_f32(W_q.data(), X_h.data(), cpu_y.data(), gp, b_h.data());
+            auto err = compute_error(gpu_y.data(), cpu_y.data(), C * N);
+            bool ok = (err.max_abs < 1e-4 && err.rel_l2 < 1e-5);
+            all_ok &= ok;
+            std::printf("[%s] Prefill q4_g64_gemm_f32 (%ux%ux%u + bias) | max=%.2e relL2=%.2e | %.1f us/call\n",
+                        ok ? "PASS" : "FAIL", C, N, K, err.max_abs, err.rel_l2, us);
+        }
+        {
+            const uint32_t C = 16u, D = 256u;
+            std::vector<float> x_f(C * D), r_f(C * D), w_f(D);
+            fill_random(x_f, rng, 1.0f); fill_random(r_f, rng, 0.5f); fill_random(w_f, rng, 1.0f);
+            auto x_h = vec_f32_to_f16(x_f), r_h = vec_f32_to_f16(r_f), w_h = vec_f32_to_f16(w_f);
+            auto x_cpu = x_h;
+            const PrefillRmsNormParams rp{D, 1e-6f, 1u, C};
+            id<MTLBuffer> bX = [device newBufferWithBytes:x_h.data() length:x_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bR = [device newBufferWithBytes:r_h.data() length:r_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bW = [device newBufferWithBytes:w_h.data() length:w_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bO = [device newBufferWithLength:C * D * 2u options:MTLResourceStorageModeShared];
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                [e setComputePipelineState:psoPfRms];
+                [e setBuffer:bX offset:0 atIndex:0]; [e setBuffer:bR offset:0 atIndex:1];
+                [e setBuffer:bW offset:0 atIndex:2]; [e setBuffer:bO offset:0 atIndex:3];
+                [e setBytes:&rp length:sizeof(rp) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(C, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+            std::vector<uint16_t> gpu_o(C * D), cpu_o(C * D);
+            std::memcpy(gpu_o.data(), [bO contents], C * D * 2u);
+            sim_rmsnorm_batch_f16_f32(x_cpu.data(), r_h.data(), w_h.data(), cpu_o.data(), rp);
+            auto err = compute_error(vec_f16_to_f32(gpu_o).data(), vec_f16_to_f32(cpu_o).data(), C * D);
+            bool ok = (err.rel_l2 < 1e-3);
+            all_ok &= ok;
+            std::printf("[%s] Prefill rmsnorm_batch_f16_f32 (C=%u, D=%u, res=1) | max=%.2e relL2=%.2e\n",
+                        ok ? "PASS" : "FAIL", C, D, err.max_abs, err.rel_l2);
+        }
+        {
+            const uint32_t C = 16u, nh = 8u, nkv = 2u, hd = 64u, pos0 = 12u, max_seq = 64u;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(hd));
+            std::vector<float> q_f(C * nh * hd), k_f(C * nkv * hd), v_f(C * nkv * hd), qnw_f(hd);
+            fill_random(q_f, rng, 0.8f); fill_random(k_f, rng, 0.8f); fill_random(v_f, rng, 0.8f); fill_random(qnw_f, rng, 1.0f);
+            auto q_h = vec_f32_to_f16(q_f), k_h = vec_f32_to_f16(k_f), v_h = vec_f32_to_f16(v_f), qnw_h = vec_f32_to_f16(qnw_f);
+
+            // Seed prefix positions 0..pos0-1 in KV cache
+            std::vector<float> kpre_f(nkv * max_seq * hd), vpre_f(nkv * max_seq * hd);
+            fill_random(kpre_f, rng, 0.5f); fill_random(vpre_f, rng, 0.5f);
+            auto kc_h = vec_f32_to_f16(kpre_f), vc_h = vec_f32_to_f16(vpre_f);
+            auto q_cpu = q_h, kc_cpu = kc_h, vc_cpu = vc_h;
+
+            const PrefillQkNormParams qkn{hd, 1e-6f, nh, C};
+            const PrefillRopeKvParams rp{nh, nkv, hd, pos0, max_seq, C, 1000000.0f, 1.0f};
+            const PrefillAttnParams   ap{nh, nkv, hd, pos0, C, max_seq, scale, 0u};
+
+            id<MTLBuffer> bQ   = [device newBufferWithBytes:q_h.data() length:q_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bK   = [device newBufferWithBytes:k_h.data() length:k_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bV   = [device newBufferWithBytes:v_h.data() length:v_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bQnw = [device newBufferWithBytes:qnw_h.data() length:qnw_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bQr  = [device newBufferWithLength:C * nh * hd * sizeof(float) options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bKc  = [device newBufferWithBytes:kc_h.data() length:kc_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bVc  = [device newBufferWithBytes:vc_h.data() length:vc_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bOut = [device newBufferWithLength:C * nh * hd * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bG   = [device newBufferWithBytes:q_h.data() length:q_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bU   = [device newBufferWithBytes:q_h.data() length:q_h.size() * 2u options:MTLResourceStorageModeShared];
+            id<MTLBuffer> bSw  = [device newBufferWithLength:C * nh * hd * 2u options:MTLResourceStorageModeShared];
+            const SiluMulParams swp{C * nh * hd, 0u, 0u, 0u};
+
+            @autoreleasepool {
+                id<MTLCommandBuffer> cb = [queue commandBuffer];
+                id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                [e setComputePipelineState:psoPfQkNorm];
+                [e setBuffer:bQ offset:0 atIndex:0]; [e setBuffer:bQnw offset:0 atIndex:1];
+                [e setBytes:&qkn length:sizeof(qkn) atIndex:2];
+                [e dispatchThreadgroups:MTLSizeMake(nh, C, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+
+                [e setComputePipelineState:psoPfRopeF16];
+                [e setBuffer:bQ offset:0 atIndex:0]; [e setBuffer:bK offset:0 atIndex:1];
+                [e setBuffer:bV offset:0 atIndex:2]; [e setBuffer:bQr offset:0 atIndex:3];
+                [e setBuffer:bKc offset:0 atIndex:4]; [e setBuffer:bVc offset:0 atIndex:5];
+                [e setBytes:&rp length:sizeof(rp) atIndex:6];
+                [e dispatchThreadgroups:MTLSizeMake(nh + nkv, C, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [e setComputePipelineState:psoPfAttnF16];
+                [e setBuffer:bQr offset:0 atIndex:0]; [e setBuffer:bKc offset:0 atIndex:1];
+                [e setBuffer:bVc offset:0 atIndex:2]; [e setBuffer:bOut offset:0 atIndex:3];
+                [e setBytes:&ap length:sizeof(ap) atIndex:4];
+                [e dispatchThreadgroups:MTLSizeMake(nh, C, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                [e setComputePipelineState:psoPfSwiglu];
+                [e setBuffer:bG offset:0 atIndex:0]; [e setBuffer:bU offset:0 atIndex:1];
+                [e setBuffer:bSw offset:0 atIndex:2]; [e setBytes:&swp length:sizeof(swp) atIndex:3];
+                [e dispatchThreadgroups:MTLSizeMake((C * nh * hd + 255u) / 256u, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+                [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+            }
+
+            std::vector<float> qr_cpu(C * nh * hd);
+            std::vector<uint16_t> out_cpu(C * nh * hd), out_gpu(C * nh * hd), sw_cpu(C * nh * hd), sw_gpu(C * nh * hd);
+            sim_qk_norm_batch_f16(q_cpu.data(), qnw_h.data(), qkn);
+            sim_rope_kv_append_batch_f16(q_cpu.data(), k_h.data(), v_h.data(), qr_cpu.data(), kc_cpu.data(), vc_cpu.data(), rp);
+            sim_prefill_causal_attn_f16(qr_cpu.data(), kc_cpu.data(), vc_cpu.data(), out_cpu.data(), ap);
+            sim_swiglu_batch_f16(q_h.data(), q_h.data(), sw_cpu.data(), C * nh * hd);
+
+            std::memcpy(out_gpu.data(), [bOut contents], C * nh * hd * 2u);
+            std::memcpy(sw_gpu.data(), [bSw contents], C * nh * hd * 2u);
+            auto e_attn = compute_error(vec_f16_to_f32(out_gpu).data(), vec_f16_to_f32(out_cpu).data(), C * nh * hd);
+            auto e_sw   = compute_error(vec_f16_to_f32(sw_gpu).data(), vec_f16_to_f32(sw_cpu).data(), C * nh * hd);
+            bool ok = (e_attn.rel_l2 < 1e-3 && e_sw.rel_l2 < 1e-3);
+            all_ok &= ok;
+            std::printf("[%s] Prefill qk_norm+rope_f16+causal_attn_f16+swiglu (C=%u, pos0=%u, GQA %u/%u, hd=%u) | attn relL2=%.2e | swiglu relL2=%.2e\n",
+                        ok ? "PASS" : "FAIL", C, pos0, nh, nkv, hd, e_attn.rel_l2, e_sw.rel_l2);
         }
 
         std::printf("\nOverall GPU-vs-CPU Verification: %s\n", all_ok ? "ALL PASSED" : "FAILED");

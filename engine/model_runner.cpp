@@ -794,10 +794,13 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
                    const std::string& kv_fmt_str,
                    int32_t split_kv_mode,
                    const std::string& split_kv_label,
+                   PrefillMode prefill_mode_req,
+                   uint32_t prefill_chunk_req,
                    const SafetensorsLoadOptions& load_opts,
                    const std::string& dump_logits_path,
                    bool eos_stop,
                    const std::string& teacher_force_csv,
+                   const std::string& teacher_force_file,
                    const std::string& dump_step_logits_path) {
     std::vector<uint32_t> prompt_ids;
     std::string prompt_source;
@@ -859,13 +862,34 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
     std::vector<float> logits;
     uint32_t pos = 0u;
 
-    // Prefill prompt tokens through the exact same decode_step codepath
+    const bool use_batched_prefill =
+        (prefill_mode_req == PrefillMode::BATCHED_CHUNKED) &&
+        (prompt_ids.size() > 1u) &&
+        (kv_fmt != E2eKvFormat::Q8_G32);
+    const PrefillMode eff_prefill_mode = use_batched_prefill
+        ? PrefillMode::BATCHED_CHUNKED
+        : PrefillMode::SEQUENTIAL_TOKEN_BY_TOKEN;
+    const uint32_t eff_prefill_chunk = use_batched_prefill ? prefill_chunk_req : 1u;
+
     const auto t_pf0 = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        const bool need_logits = (i + 1u == prompt_ids.size());
-        if (!model.forward_token(prompt_ids[i], pos++, logits, need_logits)) {
-            std::fprintf(stderr, "[ERROR] forward_token failed during prefill at pos=%u\n", pos - 1u);
-            return 1;
+    if (use_batched_prefill) {
+        while (pos < static_cast<uint32_t>(prompt_ids.size())) {
+            const uint32_t rem = static_cast<uint32_t>(prompt_ids.size()) - pos;
+            const uint32_t c_len = std::min(rem, prefill_chunk_req);
+            const bool is_last = (pos + c_len == static_cast<uint32_t>(prompt_ids.size()));
+            if (!model.forward_prefill_chunk(prompt_ids.data() + pos, c_len, pos, logits, is_last)) {
+                std::fprintf(stderr, "[ERROR] forward_prefill_chunk failed at pos0=%u len=%u\n", pos, c_len);
+                return 1;
+            }
+            pos += c_len;
+        }
+    } else {
+        for (size_t i = 0; i < prompt_ids.size(); ++i) {
+            const bool need_logits = (i + 1u == prompt_ids.size());
+            if (!model.forward_token(prompt_ids[i], pos++, logits, need_logits)) {
+                std::fprintf(stderr, "[ERROR] forward_token failed during prefill at pos=%u\n", pos - 1u);
+                return 1;
+            }
         }
     }
     const auto t_pf1 = std::chrono::steady_clock::now();
@@ -881,30 +905,39 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
                   static_cast<std::streamsize>(logits.size() * sizeof(float)));
     }
 
-    if (!teacher_force_csv.empty()) {
+    if (!teacher_force_csv.empty() || !teacher_force_file.empty()) {
         std::vector<uint32_t> tf_ids;
-        std::stringstream tfs(teacher_force_csv);
-        std::string item;
-        while (std::getline(tfs, item, ',')) {
-            if (item.empty()) continue;
-            tf_ids.push_back(static_cast<uint32_t>(std::strtoul(item.c_str(), nullptr, 10)));
+        {
+            std::string tferr;
+            if (!resolve_teacher_forced_ids(teacher_force_csv, teacher_force_file, tf_ids, tferr)) {
+                std::fprintf(stderr, "[ERROR] %s\n", tferr.c_str());
+                return 1;
+            }
         }
+        const std::string tf_ids_hash = fnv1a64_prompt_ids_hex(tf_ids);
         std::ofstream tfofs;
         if (!dump_step_logits_path.empty()) {
             tfofs.open(dump_step_logits_path, std::ios::binary);
             if (!tfofs) {
-                std::fprintf(stderr, "[ERROR] failed to open --dump-step-logits path: %s\n", dump_step_logits_path.c_str());
+                std::fprintf(stderr, "[ERROR] failed to open --dump-tf-logits/--dump-step-logits path: %s\n",
+                             dump_step_logits_path.c_str());
                 return 1;
             }
         }
         std::vector<uint32_t> tf_top1;
+        tf_top1.reserve(tf_ids.size());
         for (size_t s = 0; s < tf_ids.size(); ++s) {
             if (tfofs.is_open()) {
                 tfofs.write(reinterpret_cast<const char*>(logits.data()),
                             static_cast<std::streamsize>(logits.size() * sizeof(float)));
             }
             float top1_val = 0.0f;
-            tf_top1.push_back(argmax_f32(logits, top1_val));
+            const uint32_t top1 = argmax_f32(logits, top1_val);
+            if (!std::isfinite(top1_val)) {
+                std::fprintf(stderr, "[ERROR] Non-finite logit at teacher-forced step %zu!\n", s);
+                return 1;
+            }
+            tf_top1.push_back(top1);
             if (s + 1u < tf_ids.size()) {
                 if (!model.forward_token(tf_ids[s], pos++, logits, true)) {
                     std::fprintf(stderr, "[ERROR] CPU forward failed at teacher-forced step %zu\n", s);
@@ -913,11 +946,18 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
             }
         }
         if (tfofs.is_open()) tfofs.close();
-        std::printf(" TEACHER_FORCED: %zu steps (CPU_VERIFIED, kv_fmt=%s, prompt_len=%zu, prompt_ids_hash=%s, prompt_source=%s, prefill_mode=sequential_token_by_token)\n",
-                    tf_ids.size(), e2e_kv_format_name(kv_fmt), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str());
+        std::printf(" TEACHER_FORCED: tf_steps=%zu | tf_ids_hash=%s | vocab=%u | kv_dtype=%s | prefill_mode=%s | prefill_chunk_size=%u | tf_logits=%s\n",
+                    tf_ids.size(), tf_ids_hash.c_str(), model.cfg.vocab_size, e2e_kv_format_name(kv_fmt),
+                    prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
+                    dump_step_logits_path.empty() ? "(none)" : dump_step_logits_path.c_str());
         std::printf(" TF_TOP1=");
         for (size_t i = 0; i < tf_top1.size(); ++i) std::printf("%s%u", (i == 0u) ? "" : ",", tf_top1[i]);
         std::printf("\n");
+        std::printf(" M1_E2E_TF|status=CPU_VERIFIED|kv_fmt=%s|kv_dtype=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=%s|prefill_chunk_size=%u|tf_steps=%zu|tf_ids_hash=%s|vocab=%u\n",
+                    e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt),
+                    prompt_ids.size(), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                    prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
+                    tf_ids.size(), tf_ids_hash.c_str(), model.cfg.vocab_size);
         return 0;
     }
 
@@ -948,7 +988,8 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
     const uint32_t decode_steps = (gen_ids.size() > 1u) ? static_cast<uint32_t>(gen_ids.size() - 1u) : 0u;
     const double decode_tok_s = (decode_steps > 0u && decode_ms > 0.0) ? (static_cast<double>(decode_steps) * 1000.0 / decode_ms) : 0.0;
 
-    std::printf(" Prefill      : %zu prompt tokens in %.1f ms (prefill_mode=sequential_token_by_token)\n", prompt_ids.size(), prefill_ms);
+    std::printf(" Prefill      : %zu prompt tokens in %.1f ms (prefill_mode=%s, prefill_chunk_size=%u)\n",
+                prompt_ids.size(), prefill_ms, prefill_mode_name(eff_prefill_mode), eff_prefill_chunk);
     std::printf(" Prompt IDs   : prompt_len=%zu | prompt_ids_hash=%s | prompt_source=%s | kv_dtype=%s\n",
                 prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(), e2e_kv_format_name(kv_fmt));
     std::printf(" Decode       : %zu generated tokens (%u forward steps in %.1f ms, %.2f tok/s, CPU_VERIFIED)\n",
@@ -964,9 +1005,10 @@ int run_e2e_q4_cpu(const std::string& checkpoint_dir,
         std::printf("%s%.4f", (i == 0u) ? "" : ",", gen_top1_logits[i]);
     }
     std::printf("\n");
-    std::printf(" M1_E2E|status=CPU_VERIFIED|kv_fmt=%s|kv_dtype=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=sequential_token_by_token|gen_tokens=%zu|prefill_ms=%.2f|decode_ms=%.2f|decode_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
+    std::printf(" M1_E2E|status=CPU_VERIFIED|kv_fmt=%s|kv_dtype=%s|prompt_tokens=%zu|prompt_len=%zu|prompt_ids_hash=%s|prompt_source=%s|prefill_mode=%s|prefill_chunk_size=%u|gen_tokens=%zu|prefill_ms=%.2f|decode_ms=%.2f|decode_tok_s=%.3f|first_tok=%u|first_logit=%.6f\n",
                 e2e_kv_format_name(kv_fmt), e2e_kv_format_name(kv_fmt),
                 prompt_ids.size(), prompt_ids.size(), prompt_ids_hash.c_str(), prompt_source.c_str(),
+                prefill_mode_name(eff_prefill_mode), eff_prefill_chunk,
                 gen_ids.size(), prefill_ms, decode_ms, decode_tok_s,
                 gen_ids[0], gen_top1_logits[0]);
     std::printf(" M1_TIMING=PENDING_M1\n");
@@ -986,11 +1028,14 @@ int main(int argc, const char* argv[]) {
     std::string kv_fmt_str = "q8";
     int32_t split_kv_mode = 0;
     std::string split_kv_label = "0";
+    PrefillMode prefill_mode_req = PrefillMode::BATCHED_CHUNKED;
+    uint32_t prefill_chunk_req = 64u;
     SafetensorsLoadOptions load_opts = default_safetensors_load_options();
     std::string dump_logits_path;
     uint32_t max_new_tokens = 32u;
     bool eos_stop = false;
     std::string teacher_force_csv;
+    std::string teacher_force_file;
     std::string dump_step_logits_path;
 
     for (int i = 1; i < argc; ++i) {
@@ -1027,14 +1072,28 @@ int main(int argc, const char* argv[]) {
             dump_logits_path = argv[++i];
         } else if (arg == "--eos-stop") {
             eos_stop = true;
-        } else if (arg == "--teacher-force-ids" && i + 1 < argc) {
+        } else if (arg == "--prefill-mode" && i + 1 < argc) {
+            const std::string pm = argv[++i];
+            if (!parse_prefill_mode_arg(pm, prefill_mode_req)) {
+                std::fprintf(stderr, "[ERROR] invalid --prefill-mode '%s' (expected batched|sequential)\n", pm.c_str());
+                return 1;
+            }
+        } else if (arg == "--prefill-chunk" && i + 1 < argc) {
+            const std::string pc = argv[++i];
+            if (!parse_prefill_chunk_arg(pc, prefill_chunk_req)) {
+                std::fprintf(stderr, "[ERROR] invalid --prefill-chunk '%s' (expected integer 1..4096)\n", pc.c_str());
+                return 1;
+            }
+        } else if ((arg == "--teacher-force-ids" || arg == "--teacher-forced-ids") && i + 1 < argc) {
             teacher_force_csv = argv[++i];
-        } else if (arg == "--dump-step-logits" && i + 1 < argc) {
+        } else if ((arg == "--teacher-force-ids-file" || arg == "--teacher-forced-ids-file") && i + 1 < argc) {
+            teacher_force_file = argv[++i];
+        } else if ((arg == "--dump-step-logits" || arg == "--dump-tf-logits") && i + 1 < argc) {
             dump_step_logits_path = argv[++i];
         }
     }
     if (!e2e_dir.empty()) {
-        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, prompt_ids_file, prefill_len, prefill_len_set, max_new_tokens, kv_fmt_str, split_kv_mode, split_kv_label, load_opts, dump_logits_path, eos_stop, teacher_force_csv, dump_step_logits_path);
+        return run_e2e_q4_cpu(e2e_dir, prompt_ids_csv, prompt_ids_file, prefill_len, prefill_len_set, max_new_tokens, kv_fmt_str, split_kv_mode, split_kv_label, prefill_mode_req, prefill_chunk_req, load_opts, dump_logits_path, eos_stop, teacher_force_csv, teacher_force_file, dump_step_logits_path);
     }
     if (!safetensors_path.empty()) {
         return run_load_safetensors_cpu(safetensors_path, layer_prefix);

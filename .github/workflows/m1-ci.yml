@@ -75,7 +75,7 @@ on:
         type: boolean
         default: false
       run_ctx_h2h_mlx:
-        description: "Priority #1 FP16 KV + Split-KV self-tests/ablation + F_NOCACHE, and Priority #2 512/2K/4K head-to-head vs mlx-lm (Qwen2.5-0.5B + Qwen3-0.6B) [CI_MEASURED_M1]"
+        description: "Batched prefill: build + self-tests, batched(C=64) vs sequential parity, batched step-0 logits vs mlx-lm float32, Qwen3 teacher-forced vs mlx-lm float32 at 2K/4K, and 512/2K/4K alternating warm head-to-head vs mlx-lm [CI_MEASURED_M1]"
         type: boolean
         default: false
 
@@ -89,6 +89,10 @@ jobs:
   # ---------------------------------------------------------------------------
   engine-ci:
     name: Engine CPU + Metal checks (${{ inputs.runner_label || 'macos-15' }})
+    # Skipped when the ctx-h2h job runs: that job builds the engine and runs ./engine_host
+    # self-tests itself, and a second queued macos runner was previously cancelled
+    # ("not acquired by Runner"), marking the whole run failed.
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.run_ctx_h2h_mlx) }}
     runs-on: ${{ inputs.runner_label || 'macos-15' }}
     timeout-minutes: 60
     steps:
@@ -782,7 +786,7 @@ jobs:
           if-no-files-found: warn
 
   ctx-h2h-mlx:
-    name: "Priority #1 FP16 KV/Split-KV + Priority #2 ctx 512/2K/4K head-to-head vs mlx-lm"
+    name: "Batched prefill parity + Qwen3 TF float32 + ctx 512/2K/4K head-to-head vs mlx-lm"
     if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_ctx_h2h_mlx }}
     runs-on: ${{ inputs.runner_label || 'macos-15' }}
     timeout-minutes: 60
@@ -819,7 +823,7 @@ jobs:
           ./engine_host 2>&1 | tee ../ci_logs_h2h/h2h_03_engine_host_selftest.txt
           rc=${PIPESTATUS[0]}
           echo "engine_host_selftest_rc=$rc" | tee -a ../ci_logs_h2h/h2h_03_engine_host_selftest.txt
-          grep -n -E "FP16 KV Attn|Split-KV FP16|Split-KV FP32|Result|PASS|FAIL" ../ci_logs_h2h/h2h_03_engine_host_selftest.txt | tail -n 80 || true
+          grep -n -E "FP16 KV Attn|Split-KV FP16|Split-KV FP32|Prefill|prefill|GEMM|gemm|Result|PASS|FAIL" ../ci_logs_h2h/h2h_03_engine_host_selftest.txt | tail -n 120 || true
           exit $rc
 
       - name: Runner provenance (after self-test so the Metal device name is captured)
@@ -849,9 +853,10 @@ jobs:
           /tmp/venv_mlx/bin/pip install --quiet mlx-lm
           /tmp/venv_mlx/bin/pip show mlx mlx-lm | grep -E '^(Name|Version)' | tee ci_logs_h2h/h2h_04_mlx_versions.txt
 
-      - name: Priority #1 ablation + F_NOCACHE + Priority #2 512/2K/4K head-to-head vs mlx-lm [CI_MEASURED_M1]
+      - name: Batched prefill checks 2-5 (parity, mlx-lm float32 logits, Qwen3 teacher-forced, head-to-head) [CI_MEASURED_M1]
         run: |
           set -uo pipefail
+          /tmp/venv_mlx/bin/python3 -c "import numpy; print('numpy', numpy.__version__)" | tee ci_logs_h2h/h2h_04b_numpy.txt || /tmp/venv_mlx/bin/pip install --quiet numpy
           /tmp/venv_mlx/bin/python3 tools/bench_ctx_h2h_mlx.py \
             --repo-root "$PWD" \
             --engine-dir "$PWD/engine" \
@@ -859,16 +864,16 @@ jobs:
             --out-dir "$PWD/ci_logs_h2h" \
             --qwen25-dir /tmp/qwen25_05b_4bit \
             --qwen3-dir /tmp/qwen3_06b_4bit \
-            --budget-min 44 --pairs 4 --gen-tokens 50 2>&1 | tee ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
+            --budget-min 50 --pairs 4 --gen-tokens 50 2>&1 | tee ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
           rc=${PIPESTATUS[0]}
           echo "bench_rc=$rc" | tee -a ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt
-          grep -h -E '^(P1_|P2_|F_NOCACHE|PROMPT|VERSIONS|BUDGET|MLX_)' ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt > ci_logs_h2h/h2h_06_summary_lines.txt || true
+          grep -h -E '^(BP_|TF_|FREE_GREEDY|P2_|PROMPT|VERSIONS|BUDGET|MLX_)' ci_logs_h2h/h2h_05_bench_ctx_h2h_mlx.txt > ci_logs_h2h/h2h_06_summary_lines.txt || true
           exit $rc
 
       - name: Upload ctx head-to-head logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: CI_MEASURED_M1-ctx-h2h-${{ github.run_id }}
+          name: CI_MEASURED_M1-batched-prefill-${{ github.run_id }}
           path: ci_logs_h2h/
           if-no-files-found: warn
